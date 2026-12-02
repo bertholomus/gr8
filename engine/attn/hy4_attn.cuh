@@ -23,6 +23,7 @@
 #include "../model_geom_hy4.h"
 #include "../kernels/hy4_hc.cuh"
 #include "../kernels/hy4_mxfp8.cuh"
+#include "../kernels/hy4_opt_cfg.h"
 
 namespace hy4 {
 
@@ -186,6 +187,33 @@ __global__ void __launch_bounds__(256) k_hy4_pack_w_uk(
     __nv_bfloat16* dst = w_uk + static_cast<size_t>(idx) * geom::KV_LORA;
     const int t = threadIdx.x;
     if (t < 64) reinterpret_cast<uint4*>(dst)[t] = reinterpret_cast<const uint4*>(src)[t];
+}
+
+// Coalesced 32x32 SMEM transpose: w_uk_t [nh, KV_LORA(512), QK_NOPE(192)] -> w_uk [nh, QK_NOPE(192), KV_LORA(512)] BF16.
+// Enables expanded FA256 prefill in BF16 dense mode with ZERO extra permanent VRAM (reuses sc.kv_b_tmp)!
+// Grid: dim3(QK_NOPE / 32, KV_LORA / 32, nh) = dim3(6, 16, nh), Block: dim3(32, 8).
+__global__ void __launch_bounds__(256) k_hy4_transpose_w_uk_t(
+    const __nv_bfloat16* __restrict__ w_uk_t,
+    __nv_bfloat16* __restrict__ w_uk,
+    int nh) {
+    const int r0 = blockIdx.x * 32;
+    const int c0 = blockIdx.y * 32;
+    const int h  = blockIdx.z;
+    if (h >= nh) return;
+    __shared__ __nv_bfloat16 tile[32][33];
+    const __nv_bfloat16* src = w_uk_t + static_cast<size_t>(h) * geom::KV_LORA * geom::QK_NOPE;
+    __nv_bfloat16*       dst = w_uk   + static_cast<size_t>(h) * geom::QK_NOPE * geom::KV_LORA;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        tile[ty + j][tx] = src[static_cast<size_t>(c0 + ty + j) * geom::QK_NOPE + (r0 + tx)];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        dst[static_cast<size_t>(r0 + ty + j) * geom::KV_LORA + (c0 + tx)] = tile[tx][ty + j];
+    }
 }
 
 // =================================================================================================
@@ -1179,7 +1207,7 @@ __global__ void __launch_bounds__(256) k_hy4_mla_decode_tc(
 
     extern __shared__ __align__(16) unsigned char sm_raw[];
     __nv_bfloat16 (*sKV)[584] = reinterpret_cast<__nv_bfloat16 (*)[584]>(sm_raw); // 32 * 584 * 2 = 37,376 B
-    float (*sPart)[16][32] = reinterpret_cast<float (*)[16][32]>(sm_raw + 32 * 584 * 2); // 8 * 16 * 32 * 4 = 16,384 B
+    float2 (*sPart2)[16][16] = reinterpret_cast<float2 (*)[16][16]>(sm_raw + 32 * 584 * 2); // 8 * 16 * 16 * 8 = 16,384 B
 
     constexpr int TILE_K = 32;
     constexpr float ATTN_SCALE = 0.0625f; // 256^-0.5
@@ -1194,27 +1222,24 @@ __global__ void __launch_bounds__(256) k_hy4_mla_decode_tc(
         #pragma unroll
         for (int kt = 0; kt < 4; ++kt) s_loc[kt][0] = s_loc[kt][1] = s_loc[kt][2] = s_loc[kt][3] = 0.0f;
 
+        const int ldm_r = lane & 7;
+        const int ldm_c = lane & 8;
         #pragma unroll
         for (int kt = 0; kt < 4; ++kt) {
-            const int tk = kt * 8 + rg;
-            const bool valid_tk = (tk < nk);
             #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
-                const int c = warp * 64 + ks * 16 + 2 * tc;
-                const uint32_t b0 = valid_tk ? *reinterpret_cast<const uint32_t*>(sKV[tk] + c)     : 0u;
-                const uint32_t b1 = valid_tk ? *reinterpret_cast<const uint32_t*>(sKV[tk] + c + 8) : 0u;
+                uint32_t b0, b1;
+                ldsm_x2_bf16(&sKV[kt * 8 + ldm_r][warp * 64 + ks * 16 + ldm_c], b0, b1);
                 mma16816_bf16(s_loc[kt], qn[ks][0], qn[ks][1], qn[ks][2], qn[ks][3], b0, b1);
             }
             if (warp < 4) {
-                const int c = geom::KV_LORA + warp * 16 + 2 * tc;
-                const uint32_t b0 = valid_tk ? *reinterpret_cast<const uint32_t*>(sKV[tk] + c)     : 0u;
-                const uint32_t b1 = valid_tk ? *reinterpret_cast<const uint32_t*>(sKV[tk] + c + 8) : 0u;
+                uint32_t b0, b1;
+                ldsm_x2_bf16(&sKV[kt * 8 + ldm_r][geom::KV_LORA + warp * 16 + ldm_c], b0, b1);
                 mma16816_bf16(s_loc[kt], qr[0], qr[1], qr[2], qr[3], b0, b1);
             }
-            sPart[warp][rg][kt * 8 + 2 * tc]         = s_loc[kt][0];
-            sPart[warp][rg][kt * 8 + 2 * tc + 1]     = s_loc[kt][1];
-            sPart[warp][rg + 8][kt * 8 + 2 * tc]     = s_loc[kt][2];
-            sPart[warp][rg + 8][kt * 8 + 2 * tc + 1] = s_loc[kt][3];
+            const int swz = (kt * 4 + tc) ^ (rg << 1);
+            sPart2[warp][rg][swz]     = make_float2(s_loc[kt][0], s_loc[kt][1]);
+            sPart2[warp][rg + 8][swz] = make_float2(s_loc[kt][2], s_loc[kt][3]);
         }
         __syncthreads();
 
@@ -1225,13 +1250,14 @@ __global__ void __launch_bounds__(256) k_hy4_mla_decode_tc(
         for (int kt = 0; kt < 4; ++kt) {
             const int c0 = kt * 8 + 2 * tc;
             const int c1 = c0 + 1;
+            const int swz = (kt * 4 + tc) ^ (rg << 1);
             float sa0 = 0.0f, sa1 = 0.0f, sb0 = 0.0f, sb1 = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) {
-                sa0 += sPart[w][rg][c0];
-                sa1 += sPart[w][rg][c1];
-                sb0 += sPart[w][rg + 8][c0];
-                sb1 += sPart[w][rg + 8][c1];
+                const float2 pa = sPart2[w][rg][swz];
+                const float2 pb = sPart2[w][rg + 8][swz];
+                sa0 += pa.x; sa1 += pa.y;
+                sb0 += pb.x; sb1 += pb.y;
             }
             sc_a[2 * kt]     = (c0 < nk) ? (sa0 * ATTN_SCALE) : -INFINITY;
             sc_a[2 * kt + 1] = (c1 < nk) ? (sa1 * ATTN_SCALE) : -INFINITY;
@@ -1347,7 +1373,8 @@ __global__ void __launch_bounds__(256, 2) k_hy4_mla_decode_tc_h32(
     float* __restrict__ split_m,
     float* __restrict__ split_l,
     float* __restrict__ split_o,
-    int M, int nh, int max_pps, int NS) {
+    int M, int nh, int max_pps, int NS,
+    const __nv_bfloat16* __restrict__ q_abs_h = nullptr) {
     const int n_hg32 = nh >> 5;
     const int idx = blockIdx.x;
     const int sp = idx % NS;
@@ -1404,7 +1431,7 @@ __global__ void __launch_bounds__(256, 2) k_hy4_mla_decode_tc_h32(
 
     extern __shared__ __align__(16) unsigned char sm_raw[];
     __nv_bfloat16 (*sKV)[584] = reinterpret_cast<__nv_bfloat16 (*)[584]>(sm_raw);
-    float (*sPart)[16][16] = reinterpret_cast<float (*)[16][16]>(sm_raw + 32 * 584 * 2);
+    float2 (*sPart2)[16][8] = reinterpret_cast<float2 (*)[16][8]>(sm_raw + 32 * 584 * 2);
 
     constexpr int TILE_K = 32;
     constexpr float ATTN_SCALE = 0.0625f;
@@ -1420,6 +1447,10 @@ __global__ void __launch_bounds__(256, 2) k_hy4_mla_decode_tc_h32(
             const int h0 = hbase + g * 16;
             const __nv_bfloat16* qp_a = q_full + (static_cast<size_t>(m) * nh + h0 + rg) * geom::KVA;
             const __nv_bfloat16* qp_b = q_full + (static_cast<size_t>(m) * nh + h0 + rg + 8) * geom::KVA;
+            const __nv_bfloat16* qn_a = q_abs_h
+                ? (q_abs_h + (static_cast<size_t>(h0 + rg) * M + m) * geom::KV_LORA) : qp_a;
+            const __nv_bfloat16* qn_b = q_abs_h
+                ? (q_abs_h + (static_cast<size_t>(h0 + rg + 8) * M + m) * geom::KV_LORA) : qp_b;
 
             float sc_a[8], sc_b[8];
             float tmax_a = -INFINITY, tmax_b = -INFINITY;
@@ -1432,10 +1463,10 @@ __global__ void __launch_bounds__(256, 2) k_hy4_mla_decode_tc_h32(
                     #pragma unroll
                     for (int ks = 0; ks < 4; ++ks) {
                         const int c = warp * 64 + ks * 16 + 2 * tc;
-                        const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(qp_a + c));
-                        const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(qp_b + c));
-                        const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(qp_a + c + 8));
-                        const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(qp_b + c + 8));
+                        const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(qn_a + c));
+                        const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(qn_b + c));
+                        const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(qn_a + c + 8));
+                        const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(qn_b + c + 8));
                         uint32_t b0, b1;
                         ldsm_x2_bf16(&sKV[tk_base + ldm_r][warp * 64 + ks * 16 + ldm_c], b0, b1);
                         mma16816_bf16(s_loc, q0, q1, q2, q3, b0, b1);
@@ -1450,21 +1481,23 @@ __global__ void __launch_bounds__(256, 2) k_hy4_mla_decode_tc_h32(
                         ldsm_x2_bf16(&sKV[tk_base + ldm_r][geom::KV_LORA + warp * 16 + ldm_c], b0, b1);
                         mma16816_bf16(s_loc, q0, q1, q2, q3, b0, b1);
                     }
-                    sPart[warp][rg][kt * 8 + 2 * tc]         = s_loc[0];
-                    sPart[warp][rg][kt * 8 + 2 * tc + 1]     = s_loc[1];
-                    sPart[warp][rg + 8][kt * 8 + 2 * tc]     = s_loc[2];
-                    sPart[warp][rg + 8][kt * 8 + 2 * tc + 1] = s_loc[3];
+                    const int swz = (kt * 4 + tc) ^ rg;
+                    sPart2[warp][rg][swz]     = make_float2(s_loc[0], s_loc[1]);
+                    sPart2[warp][rg + 8][swz] = make_float2(s_loc[2], s_loc[3]);
                 }
                 __syncthreads();
                 #pragma unroll
                 for (int kt = 0; kt < 2; ++kt) {
-                    const int lc0 = kt * 8 + 2 * tc, lc1 = lc0 + 1;
+                    const int lc0 = kt * 8 + 2 * tc;
                     const int c0 = kh * 16 + lc0, c1 = c0 + 1;
+                    const int swz = (kt * 4 + tc) ^ rg;
                     float sa0 = 0.0f, sa1 = 0.0f, sb0 = 0.0f, sb1 = 0.0f;
                     #pragma unroll
                     for (int w = 0; w < 8; ++w) {
-                        sa0 += sPart[w][rg][lc0];     sa1 += sPart[w][rg][lc1];
-                        sb0 += sPart[w][rg + 8][lc0]; sb1 += sPart[w][rg + 8][lc1];
+                        const float2 pa = sPart2[w][rg][swz];
+                        const float2 pb = sPart2[w][rg + 8][swz];
+                        sa0 += pa.x; sa1 += pa.y;
+                        sb0 += pb.x; sb1 += pb.y;
                     }
                     const int idx_s = kh * 4 + kt * 2;
                     sc_a[idx_s]     = (c0 < nk) ? (sa0 * ATTN_SCALE) : -INFINITY;
@@ -1773,6 +1806,819 @@ __global__ void __launch_bounds__(256) k_hy4_mla_prefill_tc(
 //   - High-occupancy 32x32 FA256 kernel (4 warps = 2 Q-groups x 2 D-halves, 24.5 KB smem, ldmatrix.x2.trans PV,
 //     fused sigmoid(gate) epilogue directly to attn_out [M, nh, 256]).
 // =================================================================================================
+// =================================================================================================
+// 0-ULP Bit-Exact Shared-KV Multi-Query SWA Verify Kernel (2 heads x M<=8 tokens = 16 MMA rows/CTA!).
+// Loads SWA 512-row window ONCE for all M verify tokens (up to 8x less KV BW!), exact causal mask per token!
+// Grid: ((nh / 2) * NS), Block: 256 (8 warps).
+// =================================================================================================
+__global__ void __launch_bounds__(256) k_hy4_mla_swa_mq_tc(
+    const __nv_bfloat16* __restrict__ q_full,  // [M, nh, 576]
+    const float* __restrict__ sinks,           // [nh] FP32
+    const uint8_t* __restrict__ kv_mem,        // SWA ring BF16
+    const int* __restrict__ d_slot,
+    const int* __restrict__ d_pos,
+    __nv_bfloat16* __restrict__ u_h,           // [nh, M, 512] (NS == 1)
+    float* __restrict__ split_m,               // [M, NS, nh] (NS > 1)
+    float* __restrict__ split_l,               // [M, NS, nh] (NS > 1)
+    float* __restrict__ split_o,               // [M, NS, nh, 512] (NS > 1)
+    int M, int nh, int ring_len, int NS) {
+    const int n_hg2 = nh >> 1;
+    const int sp = blockIdx.x % NS;
+    const int hg2 = blockIdx.x / NS;
+    if (hg2 >= n_hg2) return;
+    const int h0 = hg2 * 2;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;  // 0..7 -> token m!
+    const int tc = lane & 3;   // 0..3
+    const int ldm_r = lane & 7;
+    const int ldm_c = lane & 8;
+
+    const int slot = d_slot[0];
+    int k_min = 0x7fffffff;
+    int k_max = -1;
+    for (int m = 0; m < M; ++m) {
+        const int pm = d_pos[m];
+        const int lm = max(0, pm - geom::SWA_WINDOW + 1);
+        if (lm < k_min) k_min = lm;
+        if (pm > k_max) k_max = pm;
+    }
+    const int total_tok = (k_max >= k_min) ? (k_max - k_min + 1) : 0;
+    const int per = (total_tok + NS - 1) / NS;
+    const int k_start = sp * per;
+    const int k_end = min(total_tok, k_start + per);
+
+    const bool vm = (rg < M);
+    const int pos_m = vm ? d_pos[rg] : -1;
+    const int lo_m  = vm ? max(0, pos_m - geom::SWA_WINDOW + 1) : 0;
+
+    // Preload Q for (m = rg, head = h0) and (m = rg, head = h0 + 1) into registers!
+    const __nv_bfloat16* qp_a = q_full + (static_cast<size_t>(vm ? rg : 0) * nh + h0)     * geom::KVA;
+    const __nv_bfloat16* qp_b = q_full + (static_cast<size_t>(vm ? rg : 0) * nh + h0 + 1) * geom::KVA;
+    uint32_t qn[4][4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int c = warp * 64 + ks * 16 + 2 * tc;
+        qn[ks][0] = vm ? *reinterpret_cast<const uint32_t*>(qp_a + c)     : 0u;
+        qn[ks][1] = vm ? *reinterpret_cast<const uint32_t*>(qp_b + c)     : 0u;
+        qn[ks][2] = vm ? *reinterpret_cast<const uint32_t*>(qp_a + c + 8) : 0u;
+        qn[ks][3] = vm ? *reinterpret_cast<const uint32_t*>(qp_b + c + 8) : 0u;
+    }
+    uint32_t qr[4] = {0u, 0u, 0u, 0u};
+    if (warp < 4) {
+        const int c = geom::KV_LORA + warp * 16 + 2 * tc;
+        qr[0] = vm ? *reinterpret_cast<const uint32_t*>(qp_a + c)     : 0u;
+        qr[1] = vm ? *reinterpret_cast<const uint32_t*>(qp_b + c)     : 0u;
+        qr[2] = vm ? *reinterpret_cast<const uint32_t*>(qp_a + c + 8) : 0u;
+        qr[3] = vm ? *reinterpret_cast<const uint32_t*>(qp_b + c + 8) : 0u;
+    }
+
+    float m_a = (sp == 0) ? sinks[h0]     : -INFINITY;
+    float m_b = (sp == 0) ? sinks[h0 + 1] : -INFINITY;
+    float l_a = (sp == 0) ? 1.0f : 0.0f;
+    float l_b = (sp == 0) ? 1.0f : 0.0f;
+
+    float o_acc[8][4];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.0f;
+
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    __nv_bfloat16 (*sKV)[584] = reinterpret_cast<__nv_bfloat16 (*)[584]>(sm_raw);
+    float (*sPart)[16][32] = reinterpret_cast<float (*)[16][32]>(sm_raw + 32 * 584 * 2);
+
+    constexpr int TILE_K = 32;
+    constexpr float ATTN_SCALE = 0.0625f;
+
+    for (int k0 = k_start; k0 < k_end; k0 += TILE_K) {
+        const int nk = min(TILE_K, k_end - k0);
+        hy4_load_kv_tile<false, KvFmt::BF16>(sKV, kv_mem, nullptr, slot, ring_len, nullptr, -1, 0, k_min, k0, nk, tid);
+        __syncthreads();
+
+        float s_loc[4][4];
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) s_loc[kt][0] = s_loc[kt][1] = s_loc[kt][2] = s_loc[kt][3] = 0.0f;
+
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t b0, b1;
+                ldsm_x2_bf16(&sKV[kt * 8 + ldm_r][warp * 64 + ks * 16 + ldm_c], b0, b1);
+                mma16816_bf16(s_loc[kt], qn[ks][0], qn[ks][1], qn[ks][2], qn[ks][3], b0, b1);
+            }
+            if (warp < 4) {
+                uint32_t b0, b1;
+                ldsm_x2_bf16(&sKV[kt * 8 + ldm_r][geom::KV_LORA + warp * 16 + ldm_c], b0, b1);
+                mma16816_bf16(s_loc[kt], qr[0], qr[1], qr[2], qr[3], b0, b1);
+            }
+            sPart[warp][rg][kt * 8 + 2 * tc]         = s_loc[kt][0];
+            sPart[warp][rg][kt * 8 + 2 * tc + 1]     = s_loc[kt][1];
+            sPart[warp][rg + 8][kt * 8 + 2 * tc]     = s_loc[kt][2];
+            sPart[warp][rg + 8][kt * 8 + 2 * tc + 1] = s_loc[kt][3];
+        }
+        __syncthreads();
+
+        float sc_a[8], sc_b[8];
+        float tmax_a = -INFINITY, tmax_b = -INFINITY;
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            const int c0 = kt * 8 + 2 * tc;
+            const int c1 = c0 + 1;
+            const int kp0 = k_min + k0 + c0;
+            const int kp1 = k_min + k0 + c1;
+            float sa0 = 0.0f, sa1 = 0.0f, sb0 = 0.0f, sb1 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                sa0 += sPart[w][rg][c0];     sa1 += sPart[w][rg][c1];
+                sb0 += sPart[w][rg + 8][c0]; sb1 += sPart[w][rg + 8][c1];
+            }
+            const bool ok0 = vm && (c0 < nk) && (kp0 >= lo_m) && (kp0 <= pos_m);
+            const bool ok1 = vm && (c1 < nk) && (kp1 >= lo_m) && (kp1 <= pos_m);
+            sc_a[2 * kt]     = ok0 ? (sa0 * ATTN_SCALE) : -INFINITY;
+            sc_a[2 * kt + 1] = ok1 ? (sa1 * ATTN_SCALE) : -INFINITY;
+            sc_b[2 * kt]     = ok0 ? (sb0 * ATTN_SCALE) : -INFINITY;
+            sc_b[2 * kt + 1] = ok1 ? (sb1 * ATTN_SCALE) : -INFINITY;
+            tmax_a = fmaxf(tmax_a, fmaxf(sc_a[2 * kt], sc_a[2 * kt + 1]));
+            tmax_b = fmaxf(tmax_b, fmaxf(sc_b[2 * kt], sc_b[2 * kt + 1]));
+        }
+        tmax_a = fmaxf(tmax_a, __shfl_xor_sync(0xffffffffu, tmax_a, 1));
+        tmax_a = fmaxf(tmax_a, __shfl_xor_sync(0xffffffffu, tmax_a, 2));
+        tmax_b = fmaxf(tmax_b, __shfl_xor_sync(0xffffffffu, tmax_b, 1));
+        tmax_b = fmaxf(tmax_b, __shfl_xor_sync(0xffffffffu, tmax_b, 2));
+
+        const float m_new_a = fmaxf(m_a, tmax_a);
+        const float m_new_b = fmaxf(m_b, tmax_b);
+        const float alpha_a = (m_a > -1e30f && m_new_a > -1e30f) ? __expf(m_a - m_new_a) : 0.0f;
+        const float alpha_b = (m_b > -1e30f && m_new_b > -1e30f) ? __expf(m_b - m_new_b) : 0.0f;
+
+        float l_tile_a = 0.0f, l_tile_b = 0.0f;
+        float pa[8], pb[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            pa[i] = (sc_a[i] > -1e30f && m_new_a > -1e30f) ? __expf(sc_a[i] - m_new_a) : 0.0f;
+            pb[i] = (sc_b[i] > -1e30f && m_new_b > -1e30f) ? __expf(sc_b[i] - m_new_b) : 0.0f;
+            l_tile_a += pa[i];
+            l_tile_b += pb[i];
+        }
+        l_tile_a += __shfl_xor_sync(0xffffffffu, l_tile_a, 1);
+        l_tile_a += __shfl_xor_sync(0xffffffffu, l_tile_a, 2);
+        l_tile_b += __shfl_xor_sync(0xffffffffu, l_tile_b, 1);
+        l_tile_b += __shfl_xor_sync(0xffffffffu, l_tile_b, 2);
+
+        l_a = l_a * alpha_a + l_tile_a;
+        l_b = l_b * alpha_b + l_tile_b;
+        m_a = m_new_a;
+        m_b = m_new_b;
+
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o_acc[nt][0] *= alpha_a; o_acc[nt][1] *= alpha_a;
+            o_acc[nt][2] *= alpha_b; o_acc[nt][3] *= alpha_b;
+        }
+
+        const uint32_t pf0[4] = { pack_bf2(pa[0], pa[1]), pack_bf2(pb[0], pb[1]), pack_bf2(pa[2], pa[3]), pack_bf2(pb[2], pb[3]) };
+        const uint32_t pf1[4] = { pack_bf2(pa[4], pa[5]), pack_bf2(pb[4], pb[5]), pack_bf2(pa[6], pa[7]), pack_bf2(pb[6], pb[7]) };
+
+        const int vrow0 = lane & 15;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int d0 = warp * 64 + nt * 8;
+            uint32_t vb0, vb1;
+            ldsm_x2_trans(&sKV[vrow0][d0], vb0, vb1);
+            mma16816_bf16(o_acc[nt], pf0[0], pf0[1], pf0[2], pf0[3], vb0, vb1);
+            if (nk > 16) {
+                uint32_t vb2, vb3;
+                ldsm_x2_trans(&sKV[16 + vrow0][d0], vb2, vb3);
+                mma16816_bf16(o_acc[nt], pf1[0], pf1[1], pf1[2], pf1[3], vb2, vb3);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (vm) {
+        if (NS == 1) {
+            const float inv_a = (l_a > 0.0f) ? (1.0f / l_a) : 0.0f;
+            const float inv_b = (l_b > 0.0f) ? (1.0f / l_b) : 0.0f;
+            __nv_bfloat16* da = u_h + (static_cast<size_t>(h0)     * M + rg) * geom::KV_LORA + warp * 64;
+            __nv_bfloat16* db = u_h + (static_cast<size_t>(h0 + 1) * M + rg) * geom::KV_LORA + warp * 64;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                *reinterpret_cast<uint32_t*>(da + nt * 8 + 2 * tc) = pack_bf2(o_acc[nt][0] * inv_a, o_acc[nt][1] * inv_a);
+                *reinterpret_cast<uint32_t*>(db + nt * 8 + 2 * tc) = pack_bf2(o_acc[nt][2] * inv_b, o_acc[nt][3] * inv_b);
+            }
+        } else {
+            const size_t sia = (static_cast<size_t>(rg) * NS + sp) * nh + h0;
+            const size_t sib = sia + 1;
+            if (warp == 0 && tc == 0) {
+                split_m[sia] = m_a; split_l[sia] = l_a;
+                split_m[sib] = m_b; split_l[sib] = l_b;
+            }
+            float* soa = split_o + sia * geom::KV_LORA + warp * 64;
+            float* sob = split_o + sib * geom::KV_LORA + warp * 64;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                soa[nt * 8 + 2 * tc]     = o_acc[nt][0];
+                soa[nt * 8 + 2 * tc + 1] = o_acc[nt][1];
+                sob[nt * 8 + 2 * tc]     = o_acc[nt][2];
+                sob[nt * 8 + 2 * tc + 1] = o_acc[nt][3];
+            }
+        }
+    }
+}
+
+// =================================================================================================
+// 0-ULP Bit-Exact Multi-Head Shared-KV Absorbed MLA Prefill Kernel (GH=4 heads x 16 queries/CTA!).
+//   - Loads sKV[32][584] ONCE for 4 heads (4x fewer KV reads & 4x fewer hy4_load_kv_tile calls!).
+//   - Reads q_abs_h[h, m, 0..511] + q_full[m, h, 512..575] directly -> skips k_hy4_q_abs_scatter!
+//   - Exact same TILE_K=32, mma16816_bf16, sPart sum order, and online softmax -> 0-ULP bit-exact!
+// Grid: dim3((seg_len + 15) / 16, nh / GH), Block: 256 (8 warps).
+// =================================================================================================
+template <bool IS_DSA, KvFmt FMT, int GH = 4>
+__global__ void __launch_bounds__(256) k_hy4_mla_prefill_tc_h4(
+    const __nv_bfloat16* __restrict__ q_full,   // [M, nh, 576] (RoPE at +512; full if q_abs_h == nullptr)
+    const __nv_bfloat16* __restrict__ q_abs_h,  // [nh, M, 512] (optional direct read!)
+    const float* __restrict__ sinks,            // [nh] FP32
+    const uint8_t* __restrict__ kv_mem,
+    const int* __restrict__ d_page_table,
+    __nv_bfloat16* __restrict__ u_h,            // [nh, M, 512]
+    int M, int nh, int max_pps, int slot, int row0, int pos0, int seg_len) {
+    const int qb = blockIdx.x;
+    const int hbase = blockIdx.y * GH;
+    const int r_base = qb * 16;
+    if (r_base >= seg_len || hbase >= nh) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2; // 0..7
+    const int tc = lane & 3;  // 0..3
+    const int ldm_r = lane & 7;
+    const int ldm_c = lane & 8;
+
+    const int ra = r_base + rg;
+    const int rb = ra + 8;
+    const bool va = (ra < seg_len);
+    const bool vb = (rb < seg_len);
+    const int pa = pos0 + ra;
+    const int pb = pos0 + rb;
+    const int row_a = row0 + (va ? ra : 0);
+    const int row_b = row0 + (vb ? rb : 0);
+
+    const int p_first = pos0 + r_base;
+    const int p_last  = pos0 + min(seg_len, r_base + 16) - 1;
+    const int k_start = IS_DSA ? 0 : max(0, p_first - geom::SWA_WINDOW + 1);
+    const int k_end   = p_last + 1;
+
+    float m_a[GH], m_b[GH], l_a[GH], l_b[GH];
+    float o_acc[GH][8][4];
+    #pragma unroll
+    for (int g = 0; g < GH; ++g) {
+        const float sh = sinks[hbase + g];
+        m_a[g] = sh; m_b[g] = sh;
+        l_a[g] = 1.0f; l_b[g] = 1.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o_acc[g][nt][0] = o_acc[g][nt][1] = o_acc[g][nt][2] = o_acc[g][nt][3] = 0.0f;
+        }
+    }
+
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    __nv_bfloat16 (*sKV)[584] = reinterpret_cast<__nv_bfloat16 (*)[584]>(sm_raw);
+    float (*sPart)[16][32] = reinterpret_cast<float (*)[16][32]>(sm_raw + 32 * 584 * 2);
+
+    constexpr int TILE_K = 32;
+    constexpr float ATTN_SCALE = 0.0625f;
+    const int lo_a = IS_DSA ? 0 : max(0, pa - geom::SWA_WINDOW + 1);
+    const int lo_b = IS_DSA ? 0 : max(0, pb - geom::SWA_WINDOW + 1);
+    const int vrow0 = lane & 15;
+
+    for (int k0 = k_start; k0 < k_end; k0 += TILE_K) {
+        const int nk = min(TILE_K, k_end - k0);
+        hy4_load_kv_tile<IS_DSA, FMT>(sKV, kv_mem, d_page_table, slot, max_pps, nullptr, -1, 0, 0, k0, nk, tid);
+        __syncthreads();
+
+        #pragma unroll
+        for (int g = 0; g < GH; ++g) {
+            const int h = hbase + g;
+            const __nv_bfloat16* qp_a = q_full + (static_cast<size_t>(row_a) * nh + h) * geom::KVA;
+            const __nv_bfloat16* qp_b = q_full + (static_cast<size_t>(row_b) * nh + h) * geom::KVA;
+            const __nv_bfloat16* qn_a = q_abs_h ? (q_abs_h + (static_cast<size_t>(h) * M + row_a) * geom::KV_LORA) : qp_a;
+            const __nv_bfloat16* qn_b = q_abs_h ? (q_abs_h + (static_cast<size_t>(h) * M + row_b) * geom::KV_LORA) : qp_b;
+
+            uint32_t qn[4][4];
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int c = warp * 64 + ks * 16 + 2 * tc;
+                qn[ks][0] = va ? __ldg(reinterpret_cast<const uint32_t*>(qn_a + c))     : 0u;
+                qn[ks][1] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qn_b + c))     : 0u;
+                qn[ks][2] = va ? __ldg(reinterpret_cast<const uint32_t*>(qn_a + c + 8)) : 0u;
+                qn[ks][3] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qn_b + c + 8)) : 0u;
+            }
+            uint32_t qr[4] = {0u, 0u, 0u, 0u};
+            if (warp < 4) {
+                const int c = geom::KV_LORA + warp * 16 + 2 * tc;
+                qr[0] = va ? __ldg(reinterpret_cast<const uint32_t*>(qp_a + c))     : 0u;
+                qr[1] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qp_b + c))     : 0u;
+                qr[2] = va ? __ldg(reinterpret_cast<const uint32_t*>(qp_a + c + 8)) : 0u;
+                qr[3] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qp_b + c + 8)) : 0u;
+            }
+
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                float sl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    uint32_t b0, b1;
+                    ldsm_x2_bf16(&sKV[kt * 8 + ldm_r][warp * 64 + ks * 16 + ldm_c], b0, b1);
+                    mma16816_bf16(sl, qn[ks][0], qn[ks][1], qn[ks][2], qn[ks][3], b0, b1);
+                }
+                if (warp < 4) {
+                    uint32_t b0, b1;
+                    ldsm_x2_bf16(&sKV[kt * 8 + ldm_r][geom::KV_LORA + warp * 16 + ldm_c], b0, b1);
+                    mma16816_bf16(sl, qr[0], qr[1], qr[2], qr[3], b0, b1);
+                }
+                sPart[warp][rg][kt * 8 + 2 * tc]         = sl[0];
+                sPart[warp][rg][kt * 8 + 2 * tc + 1]     = sl[1];
+                sPart[warp][rg + 8][kt * 8 + 2 * tc]     = sl[2];
+                sPart[warp][rg + 8][kt * 8 + 2 * tc + 1] = sl[3];
+            }
+            __syncthreads();
+
+            float sc_a[8], sc_b[8];
+            float tmax_a = -INFINITY, tmax_b = -INFINITY;
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                const int c0 = kt * 8 + 2 * tc;
+                const int c1 = c0 + 1;
+                const int kp0 = k0 + c0, kp1 = k0 + c1;
+                float sa0 = 0.0f, sa1 = 0.0f, sb0 = 0.0f, sb1 = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    sa0 += sPart[w][rg][c0];     sa1 += sPart[w][rg][c1];
+                    sb0 += sPart[w][rg + 8][c0]; sb1 += sPart[w][rg + 8][c1];
+                }
+                const bool oka0 = va && (c0 < nk) && (kp0 >= lo_a) && (kp0 <= pa);
+                const bool oka1 = va && (c1 < nk) && (kp1 >= lo_a) && (kp1 <= pa);
+                const bool okb0 = vb && (c0 < nk) && (kp0 >= lo_b) && (kp0 <= pb);
+                const bool okb1 = vb && (c1 < nk) && (kp1 >= lo_b) && (kp1 <= pb);
+                sc_a[2 * kt]     = oka0 ? (sa0 * ATTN_SCALE) : -INFINITY;
+                sc_a[2 * kt + 1] = oka1 ? (sa1 * ATTN_SCALE) : -INFINITY;
+                sc_b[2 * kt]     = okb0 ? (sb0 * ATTN_SCALE) : -INFINITY;
+                sc_b[2 * kt + 1] = okb1 ? (sb1 * ATTN_SCALE) : -INFINITY;
+                tmax_a = fmaxf(tmax_a, fmaxf(sc_a[2 * kt], sc_a[2 * kt + 1]));
+                tmax_b = fmaxf(tmax_b, fmaxf(sc_b[2 * kt], sc_b[2 * kt + 1]));
+            }
+            tmax_a = fmaxf(tmax_a, __shfl_xor_sync(0xffffffffu, tmax_a, 1));
+            tmax_a = fmaxf(tmax_a, __shfl_xor_sync(0xffffffffu, tmax_a, 2));
+            tmax_b = fmaxf(tmax_b, __shfl_xor_sync(0xffffffffu, tmax_b, 1));
+            tmax_b = fmaxf(tmax_b, __shfl_xor_sync(0xffffffffu, tmax_b, 2));
+
+            const float m_new_a = fmaxf(m_a[g], tmax_a);
+            const float m_new_b = fmaxf(m_b[g], tmax_b);
+            const float alpha_a = __expf(m_a[g] - m_new_a);
+            const float alpha_b = __expf(m_b[g] - m_new_b);
+
+            float l_tile_a = 0.0f, l_tile_b = 0.0f;
+            float pa_v[8], pb_v[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                pa_v[i] = (sc_a[i] > -1e30f) ? __expf(sc_a[i] - m_new_a) : 0.0f;
+                pb_v[i] = (sc_b[i] > -1e30f) ? __expf(sc_b[i] - m_new_b) : 0.0f;
+                l_tile_a += pa_v[i];
+                l_tile_b += pb_v[i];
+            }
+            l_tile_a += __shfl_xor_sync(0xffffffffu, l_tile_a, 1);
+            l_tile_a += __shfl_xor_sync(0xffffffffu, l_tile_a, 2);
+            l_tile_b += __shfl_xor_sync(0xffffffffu, l_tile_b, 1);
+            l_tile_b += __shfl_xor_sync(0xffffffffu, l_tile_b, 2);
+
+            l_a[g] = l_a[g] * alpha_a + l_tile_a;
+            l_b[g] = l_b[g] * alpha_b + l_tile_b;
+            m_a[g] = m_new_a;
+            m_b[g] = m_new_b;
+
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                o_acc[g][nt][0] *= alpha_a; o_acc[g][nt][1] *= alpha_a;
+                o_acc[g][nt][2] *= alpha_b; o_acc[g][nt][3] *= alpha_b;
+            }
+
+            const uint32_t pf0[4] = { pack_bf2(pa_v[0], pa_v[1]), pack_bf2(pb_v[0], pb_v[1]), pack_bf2(pa_v[2], pa_v[3]), pack_bf2(pb_v[2], pb_v[3]) };
+            const uint32_t pf1[4] = { pack_bf2(pa_v[4], pa_v[5]), pack_bf2(pb_v[4], pb_v[5]), pack_bf2(pa_v[6], pa_v[7]), pack_bf2(pb_v[6], pb_v[7]) };
+
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int d0 = warp * 64 + nt * 8;
+                uint32_t vb0, vb1;
+                ldsm_x2_trans(&sKV[vrow0][d0], vb0, vb1);
+                mma16816_bf16(o_acc[g][nt], pf0[0], pf0[1], pf0[2], pf0[3], vb0, vb1);
+                if (nk > 16) {
+                    uint32_t vb2, vb3;
+                    ldsm_x2_trans(&sKV[16 + vrow0][d0], vb2, vb3);
+                    mma16816_bf16(o_acc[g][nt], pf1[0], pf1[1], pf1[2], pf1[3], vb2, vb3);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int g = 0; g < GH; ++g) {
+        const int h = hbase + g;
+        const float inv_a = (l_a[g] > 0.0f) ? (1.0f / l_a[g]) : 0.0f;
+        const float inv_b = (l_b[g] > 0.0f) ? (1.0f / l_b[g]) : 0.0f;
+        if (va) {
+            __nv_bfloat16* da = u_h + (static_cast<size_t>(h) * M + row0 + ra) * geom::KV_LORA + warp * 64;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                *reinterpret_cast<uint32_t*>(da + nt * 8 + 2 * tc) = pack_bf2(o_acc[g][nt][0] * inv_a, o_acc[g][nt][1] * inv_a);
+            }
+        }
+        if (vb) {
+            __nv_bfloat16* db = u_h + (static_cast<size_t>(h) * M + row0 + rb) * geom::KV_LORA + warp * 64;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                *reinterpret_cast<uint32_t*>(db + nt * 8 + 2 * tc) = pack_bf2(o_acc[g][nt][2] * inv_b, o_acc[g][nt][3] * inv_b);
+            }
+        }
+    }
+}
+
+// =================================================================================================
+// 2-CTA/SM Absorbed MLA Prefill (MLA_2CTA_SMEM = 49,664 B < 50,688 B on GB10 -> 16 warps/SM = 2x occupancy!):
+//   - Splits sKV into sKV_nope[32][520] (33,280 B) + union { sKV_rope[32][72] (4,608 B), sPart[8][16][32] (16,384 B) }!
+//   - Warps 0..3 hoist sKV_rope into 8 registers br[4][2] once per TILE_K=32, freeing sPart with zero extra SMEM.
+//   - Zero integer divisions in BF16 KV load (pure bit-shifts >>6 / >>3), direct q_abs_h read (skips q_abs_scatter),
+//     exact TILE_K=32, exact mma16816_bf16 & w=0..7 sPart order -> 0-ULP bit-exact!
+// =================================================================================================
+static constexpr int MLA_2CTA_SMEM = 32 * 520 * 2 + 8 * 16 * 32 * 4; // 49,664 B (< 50,688 B -> 2 CTAs/SM!)
+
+template <bool IS_DSA, KvFmt FMT>
+__device__ __forceinline__ void hy4_load_kv_tile_split(
+    __nv_bfloat16 (*sKV_nope)[520],
+    __nv_bfloat16 (*sKV_rope)[72],
+    const uint8_t* __restrict__ kv_mem,
+    const int* __restrict__ d_page_table,
+    int slot, int max_pps, int k0, int nk, int tid) {
+    if constexpr (!IS_DSA || FMT == KvFmt::BF16) {
+        const int total_nope = nk * 64; // 512 bf16 = 64 uint4
+        for (int idx4 = tid; idx4 < total_nope; idx4 += 256) {
+            const int tk = idx4 >> 6;
+            const int u4 = idx4 & 63;
+            const int tpos = k0 + tk;
+            const __nv_bfloat16* src;
+            if constexpr (IS_DSA) {
+                const int ppage = d_page_table[static_cast<size_t>(slot) * max_pps + (tpos / geom::KV_PAGE)];
+                src = reinterpret_cast<const __nv_bfloat16*>(kv_mem) +
+                      (static_cast<size_t>(ppage) * geom::KV_PAGE + (tpos % geom::KV_PAGE)) * geom::KVA;
+            } else {
+                src = reinterpret_cast<const __nv_bfloat16*>(kv_mem) +
+                      (static_cast<size_t>(slot) * max_pps + (tpos & (max_pps - 1))) * geom::KVA;
+            }
+            *reinterpret_cast<uint4*>(sKV_nope[tk] + u4 * 8) = reinterpret_cast<const uint4*>(src)[u4];
+        }
+        const int total_rope = nk * 8; // 64 bf16 = 8 uint4 (max 256 -> 1 pass!)
+        if (tid < total_rope) {
+            const int tk = tid >> 3;
+            const int u4 = tid & 7;
+            const int tpos = k0 + tk;
+            const __nv_bfloat16* src;
+            if constexpr (IS_DSA) {
+                const int ppage = d_page_table[static_cast<size_t>(slot) * max_pps + (tpos / geom::KV_PAGE)];
+                src = reinterpret_cast<const __nv_bfloat16*>(kv_mem) +
+                      (static_cast<size_t>(ppage) * geom::KV_PAGE + (tpos % geom::KV_PAGE)) * geom::KVA;
+            } else {
+                src = reinterpret_cast<const __nv_bfloat16*>(kv_mem) +
+                      (static_cast<size_t>(slot) * max_pps + (tpos & (max_pps - 1))) * geom::KVA;
+            }
+            *reinterpret_cast<uint4*>(sKV_rope[tk] + u4 * 8) = reinterpret_cast<const uint4*>(src + geom::KV_LORA)[u4];
+        }
+    } else if constexpr (FMT == KvFmt::FP8) {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        for (int tk = warp; tk < nk; tk += 8) {
+            const int tpos = k0 + tk;
+            const int ppage = d_page_table[static_cast<size_t>(slot) * max_pps + (tpos / geom::KV_PAGE)];
+            const uint8_t* src = kv_mem + (static_cast<size_t>(ppage) * geom::KV_PAGE + (tpos % geom::KV_PAGE)) * KV_FP8_STRIDE;
+            const __half* scs = reinterpret_cast<const __half*>(src + 512);
+            const uint4 qv = reinterpret_cast<const uint4*>(src)[lane];
+            const float sc = __half2float(scs[lane >> 1]);
+            float2 f[8];
+            mx8::fp8x4_unpack(qv.x, f[0], f[1]);
+            mx8::fp8x4_unpack(qv.y, f[2], f[3]);
+            mx8::fp8x4_unpack(qv.z, f[4], f[5]);
+            mx8::fp8x4_unpack(qv.w, f[6], f[7]);
+            uint4 o0, o1;
+            o0.x = pack_bf2(f[0].x * sc, f[0].y * sc);
+            o0.y = pack_bf2(f[1].x * sc, f[1].y * sc);
+            o0.z = pack_bf2(f[2].x * sc, f[2].y * sc);
+            o0.w = pack_bf2(f[3].x * sc, f[3].y * sc);
+            o1.x = pack_bf2(f[4].x * sc, f[4].y * sc);
+            o1.y = pack_bf2(f[5].x * sc, f[5].y * sc);
+            o1.z = pack_bf2(f[6].x * sc, f[6].y * sc);
+            o1.w = pack_bf2(f[7].x * sc, f[7].y * sc);
+            *reinterpret_cast<uint4*>(sKV_nope[tk] + lane * 16)     = o0;
+            *reinterpret_cast<uint4*>(sKV_nope[tk] + lane * 16 + 8) = o1;
+            *reinterpret_cast<uint32_t*>(sKV_rope[tk] + lane * 2)   = reinterpret_cast<const uint32_t*>(src + 544)[lane];
+        }
+    } else { // KvFmt::INT4
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        for (int tk = warp; tk < nk; tk += 8) {
+            const int tpos = k0 + tk;
+            const int ppage = d_page_table[static_cast<size_t>(slot) * max_pps + (tpos / geom::KV_PAGE)];
+            const uint8_t* src = kv_mem + (static_cast<size_t>(ppage) * geom::KV_PAGE + (tpos % geom::KV_PAGE)) * KV_INT4_STRIDE;
+            const __half* scs = reinterpret_cast<const __half*>(src + 256);
+            const uint2 raw = reinterpret_cast<const uint2*>(src)[lane];
+            const float sc = __half2float(scs[lane >> 1]);
+            auto unpack_u32 = [&](uint32_t w, uint4& dst) {
+                uint32_t out[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t b = (w >> (8 * i)) & 0xffu;
+                    const float x0 = static_cast<float>(static_cast<int>(b & 0xfu) - 8) * sc;
+                    const float x1 = static_cast<float>(static_cast<int>(b >> 4) - 8) * sc;
+                    out[i] = pack_bf2(x0, x1);
+                }
+                dst = make_uint4(out[0], out[1], out[2], out[3]);
+            };
+            uint4 o0, o1;
+            unpack_u32(raw.x, o0);
+            unpack_u32(raw.y, o1);
+            *reinterpret_cast<uint4*>(sKV_nope[tk] + lane * 16)     = o0;
+            *reinterpret_cast<uint4*>(sKV_nope[tk] + lane * 16 + 8) = o1;
+            *reinterpret_cast<uint32_t*>(sKV_rope[tk] + lane * 2)   = reinterpret_cast<const uint32_t*>(src + 288)[lane];
+        }
+    }
+    if (nk < 32) {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int idx4 = nk * 64 + tid; idx4 < 32 * 64; idx4 += 256) {
+            *reinterpret_cast<uint4*>(sKV_nope[idx4 >> 6] + (idx4 & 63) * 8) = z;
+        }
+        const int idxr = nk * 8 + tid;
+        if (idxr < 32 * 8) {
+            *reinterpret_cast<uint4*>(sKV_rope[idxr >> 3] + (idxr & 7) * 8) = z;
+        }
+    }
+}
+
+template <bool IS_DSA, KvFmt FMT, int GH>
+__global__ void __launch_bounds__(256, 2) k_hy4_mla_prefill_tc_2cta(
+    const __nv_bfloat16* __restrict__ q_full,   // [M, nh, 576]
+    const __nv_bfloat16* __restrict__ q_abs_h,  // [nh, M, 512] (optional direct read!)
+    const float* __restrict__ sinks,            // [nh] FP32
+    const uint8_t* __restrict__ kv_mem,
+    const int* __restrict__ d_page_table,
+    __nv_bfloat16* __restrict__ u_h,            // [nh, M, 512]
+    int M, int nh, int max_pps, int slot, int row0, int pos0, int seg_len) {
+    const int qb = blockIdx.x;
+    const int hbase = blockIdx.y * GH;
+    const int r_base = qb * 16;
+    if (r_base >= seg_len || hbase >= nh) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int tc = lane & 3;
+    const int ldm_r = lane & 7;
+    const int ldm_c = lane & 8;
+
+    const int ra = r_base + rg;
+    const int rb = ra + 8;
+    const bool va = (ra < seg_len);
+    const bool vb = (rb < seg_len);
+    const int pa = pos0 + ra;
+    const int pb = pos0 + rb;
+    const int row_a = row0 + (va ? ra : 0);
+    const int row_b = row0 + (vb ? rb : 0);
+
+    const int p_first = pos0 + r_base;
+    const int p_last  = pos0 + min(seg_len, r_base + 16) - 1;
+    const int k_start = IS_DSA ? 0 : max(0, p_first - geom::SWA_WINDOW + 1);
+    const int k_end   = p_last + 1;
+
+    // For GH==1, preload Q once in registers before k0 loop (only 20 regs!).
+    uint32_t qn0[4][4];
+    uint32_t qr0[4] = {0u, 0u, 0u, 0u};
+    if constexpr (GH == 1) {
+        const __nv_bfloat16* qp_a = q_full + (static_cast<size_t>(row_a) * nh + hbase) * geom::KVA;
+        const __nv_bfloat16* qp_b = q_full + (static_cast<size_t>(row_b) * nh + hbase) * geom::KVA;
+        const __nv_bfloat16* qn_a = q_abs_h ? (q_abs_h + (static_cast<size_t>(hbase) * M + row_a) * geom::KV_LORA) : qp_a;
+        const __nv_bfloat16* qn_b = q_abs_h ? (q_abs_h + (static_cast<size_t>(hbase) * M + row_b) * geom::KV_LORA) : qp_b;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int c = warp * 64 + ks * 16 + 2 * tc;
+            qn0[ks][0] = va ? __ldg(reinterpret_cast<const uint32_t*>(qn_a + c))     : 0u;
+            qn0[ks][1] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qn_b + c))     : 0u;
+            qn0[ks][2] = va ? __ldg(reinterpret_cast<const uint32_t*>(qn_a + c + 8)) : 0u;
+            qn0[ks][3] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qn_b + c + 8)) : 0u;
+        }
+        if (warp < 4) {
+            const int c = geom::KV_LORA + warp * 16 + 2 * tc;
+            qr0[0] = va ? __ldg(reinterpret_cast<const uint32_t*>(qp_a + c))     : 0u;
+            qr0[1] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qp_b + c))     : 0u;
+            qr0[2] = va ? __ldg(reinterpret_cast<const uint32_t*>(qp_a + c + 8)) : 0u;
+            qr0[3] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qp_b + c + 8)) : 0u;
+        }
+    }
+
+    float m_a[GH], m_b[GH], l_a[GH], l_b[GH];
+    float o_acc[GH][8][4];
+    #pragma unroll
+    for (int g = 0; g < GH; ++g) {
+        const float sh = sinks[hbase + g];
+        m_a[g] = sh; m_b[g] = sh;
+        l_a[g] = 1.0f; l_b[g] = 1.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o_acc[g][nt][0] = o_acc[g][nt][1] = o_acc[g][nt][2] = o_acc[g][nt][3] = 0.0f;
+        }
+    }
+
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    __nv_bfloat16 (*sKV_nope)[520] = reinterpret_cast<__nv_bfloat16 (*)[520]>(sm_raw);
+    __nv_bfloat16 (*sKV_rope)[72]  = reinterpret_cast<__nv_bfloat16 (*)[72]>(sm_raw + 32 * 520 * 2);
+    float2 (*sPart2)[16][16]       = reinterpret_cast<float2 (*)[16][16]>(sm_raw + 32 * 520 * 2);
+
+    constexpr int TILE_K = 32;
+    constexpr float ATTN_SCALE = 0.0625f;
+    const int lo_a = IS_DSA ? 0 : max(0, pa - geom::SWA_WINDOW + 1);
+    const int lo_b = IS_DSA ? 0 : max(0, pb - geom::SWA_WINDOW + 1);
+    const int vrow0 = lane & 15;
+
+    for (int k0 = k_start; k0 < k_end; k0 += TILE_K) {
+        const int nk = min(TILE_K, k_end - k0);
+        hy4_load_kv_tile_split<IS_DSA, FMT>(sKV_nope, sKV_rope, kv_mem, d_page_table, slot, max_pps, k0, nk, tid);
+        __syncthreads();
+
+        uint32_t br[4][2];
+        if (warp < 4) {
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                ldsm_x2_bf16(&sKV_rope[kt * 8 + ldm_r][warp * 16 + ldm_c], br[kt][0], br[kt][1]);
+            }
+        }
+        __syncthreads(); // sKV_rope now free -> sPart usable for all GH heads!
+
+        #pragma unroll
+        for (int g = 0; g < GH; ++g) {
+            uint32_t qn[4][4];
+            uint32_t qr[4];
+            if constexpr (GH == 1) {
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    qn[ks][0] = qn0[ks][0]; qn[ks][1] = qn0[ks][1];
+                    qn[ks][2] = qn0[ks][2]; qn[ks][3] = qn0[ks][3];
+                }
+                qr[0] = qr0[0]; qr[1] = qr0[1]; qr[2] = qr0[2]; qr[3] = qr0[3];
+            } else {
+                const int h = hbase + g;
+                const __nv_bfloat16* qp_a = q_full + (static_cast<size_t>(row_a) * nh + h) * geom::KVA;
+                const __nv_bfloat16* qp_b = q_full + (static_cast<size_t>(row_b) * nh + h) * geom::KVA;
+                const __nv_bfloat16* qn_a = q_abs_h ? (q_abs_h + (static_cast<size_t>(h) * M + row_a) * geom::KV_LORA) : qp_a;
+                const __nv_bfloat16* qn_b = q_abs_h ? (q_abs_h + (static_cast<size_t>(h) * M + row_b) * geom::KV_LORA) : qp_b;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int c = warp * 64 + ks * 16 + 2 * tc;
+                    qn[ks][0] = va ? __ldg(reinterpret_cast<const uint32_t*>(qn_a + c))     : 0u;
+                    qn[ks][1] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qn_b + c))     : 0u;
+                    qn[ks][2] = va ? __ldg(reinterpret_cast<const uint32_t*>(qn_a + c + 8)) : 0u;
+                    qn[ks][3] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qn_b + c + 8)) : 0u;
+                }
+                qr[0] = qr[1] = qr[2] = qr[3] = 0u;
+                if (warp < 4) {
+                    const int c = geom::KV_LORA + warp * 16 + 2 * tc;
+                    qr[0] = va ? __ldg(reinterpret_cast<const uint32_t*>(qp_a + c))     : 0u;
+                    qr[1] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qp_b + c))     : 0u;
+                    qr[2] = va ? __ldg(reinterpret_cast<const uint32_t*>(qp_a + c + 8)) : 0u;
+                    qr[3] = vb ? __ldg(reinterpret_cast<const uint32_t*>(qp_b + c + 8)) : 0u;
+                }
+            }
+
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                float sl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    uint32_t b0, b1;
+                    ldsm_x2_bf16(&sKV_nope[kt * 8 + ldm_r][warp * 64 + ks * 16 + ldm_c], b0, b1);
+                    mma16816_bf16(sl, qn[ks][0], qn[ks][1], qn[ks][2], qn[ks][3], b0, b1);
+                }
+                if (warp < 4) {
+                    mma16816_bf16(sl, qr[0], qr[1], qr[2], qr[3], br[kt][0], br[kt][1]);
+                }
+                const int swz = (kt * 4 + tc) ^ (rg << 1);
+                sPart2[warp][rg][swz]     = make_float2(sl[0], sl[1]);
+                sPart2[warp][rg + 8][swz] = make_float2(sl[2], sl[3]);
+            }
+            __syncthreads();
+
+            float sc_a[8], sc_b[8];
+            float tmax_a = -INFINITY, tmax_b = -INFINITY;
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                const int c0 = kt * 8 + 2 * tc;
+                const int c1 = c0 + 1;
+                const int kp0 = k0 + c0, kp1 = k0 + c1;
+                const int swz = (kt * 4 + tc) ^ (rg << 1);
+                float sa0 = 0.0f, sa1 = 0.0f, sb0 = 0.0f, sb1 = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const float2 pa = sPart2[w][rg][swz];
+                    const float2 pb = sPart2[w][rg + 8][swz];
+                    sa0 += pa.x; sa1 += pa.y;
+                    sb0 += pb.x; sb1 += pb.y;
+                }
+                const bool oka0 = va && (c0 < nk) && (kp0 >= lo_a) && (kp0 <= pa);
+                const bool oka1 = va && (c1 < nk) && (kp1 >= lo_a) && (kp1 <= pa);
+                const bool okb0 = vb && (c0 < nk) && (kp0 >= lo_b) && (kp0 <= pb);
+                const bool okb1 = vb && (c1 < nk) && (kp1 >= lo_b) && (kp1 <= pb);
+                sc_a[2 * kt]     = oka0 ? (sa0 * ATTN_SCALE) : -INFINITY;
+                sc_a[2 * kt + 1] = oka1 ? (sa1 * ATTN_SCALE) : -INFINITY;
+                sc_b[2 * kt]     = okb0 ? (sb0 * ATTN_SCALE) : -INFINITY;
+                sc_b[2 * kt + 1] = okb1 ? (sb1 * ATTN_SCALE) : -INFINITY;
+                tmax_a = fmaxf(tmax_a, fmaxf(sc_a[2 * kt], sc_a[2 * kt + 1]));
+                tmax_b = fmaxf(tmax_b, fmaxf(sc_b[2 * kt], sc_b[2 * kt + 1]));
+            }
+            tmax_a = fmaxf(tmax_a, __shfl_xor_sync(0xffffffffu, tmax_a, 1));
+            tmax_a = fmaxf(tmax_a, __shfl_xor_sync(0xffffffffu, tmax_a, 2));
+            tmax_b = fmaxf(tmax_b, __shfl_xor_sync(0xffffffffu, tmax_b, 1));
+            tmax_b = fmaxf(tmax_b, __shfl_xor_sync(0xffffffffu, tmax_b, 2));
+
+            const float m_new_a = fmaxf(m_a[g], tmax_a);
+            const float m_new_b = fmaxf(m_b[g], tmax_b);
+            const float alpha_a = __expf(m_a[g] - m_new_a);
+            const float alpha_b = __expf(m_b[g] - m_new_b);
+
+            float l_tile_a = 0.0f, l_tile_b = 0.0f;
+            float pa_v[8], pb_v[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                pa_v[i] = (sc_a[i] > -1e30f) ? __expf(sc_a[i] - m_new_a) : 0.0f;
+                pb_v[i] = (sc_b[i] > -1e30f) ? __expf(sc_b[i] - m_new_b) : 0.0f;
+                l_tile_a += pa_v[i];
+                l_tile_b += pb_v[i];
+            }
+            l_tile_a += __shfl_xor_sync(0xffffffffu, l_tile_a, 1);
+            l_tile_a += __shfl_xor_sync(0xffffffffu, l_tile_a, 2);
+            l_tile_b += __shfl_xor_sync(0xffffffffu, l_tile_b, 1);
+            l_tile_b += __shfl_xor_sync(0xffffffffu, l_tile_b, 2);
+
+            l_a[g] = l_a[g] * alpha_a + l_tile_a;
+            l_b[g] = l_b[g] * alpha_b + l_tile_b;
+            m_a[g] = m_new_a;
+            m_b[g] = m_new_b;
+
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                o_acc[g][nt][0] *= alpha_a; o_acc[g][nt][1] *= alpha_a;
+                o_acc[g][nt][2] *= alpha_b; o_acc[g][nt][3] *= alpha_b;
+            }
+
+            const uint32_t pf0[4] = { pack_bf2(pa_v[0], pa_v[1]), pack_bf2(pb_v[0], pb_v[1]), pack_bf2(pa_v[2], pa_v[3]), pack_bf2(pb_v[2], pb_v[3]) };
+            const uint32_t pf1[4] = { pack_bf2(pa_v[4], pa_v[5]), pack_bf2(pb_v[4], pb_v[5]), pack_bf2(pa_v[6], pa_v[7]), pack_bf2(pb_v[6], pb_v[7]) };
+
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int d0 = warp * 64 + nt * 8;
+                uint32_t vb0, vb1;
+                ldsm_x2_trans(&sKV_nope[vrow0][d0], vb0, vb1);
+                mma16816_bf16(o_acc[g][nt], pf0[0], pf0[1], pf0[2], pf0[3], vb0, vb1);
+                if (nk > 16) {
+                    uint32_t vb2, vb3;
+                    ldsm_x2_trans(&sKV_nope[16 + vrow0][d0], vb2, vb3);
+                    mma16816_bf16(o_acc[g][nt], pf1[0], pf1[1], pf1[2], pf1[3], vb2, vb3);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int g = 0; g < GH; ++g) {
+        const int h = hbase + g;
+        const float inv_a = (l_a[g] > 0.0f) ? (1.0f / l_a[g]) : 0.0f;
+        const float inv_b = (l_b[g] > 0.0f) ? (1.0f / l_b[g]) : 0.0f;
+        if (va) {
+            __nv_bfloat16* da = u_h + (static_cast<size_t>(h) * M + row0 + ra) * geom::KV_LORA + warp * 64;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                *reinterpret_cast<uint32_t*>(da + nt * 8 + 2 * tc) = pack_bf2(o_acc[g][nt][0] * inv_a, o_acc[g][nt][1] * inv_a);
+            }
+        }
+        if (vb) {
+            __nv_bfloat16* db = u_h + (static_cast<size_t>(h) * M + row0 + rb) * geom::KV_LORA + warp * 64;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                *reinterpret_cast<uint32_t*>(db + nt * 8 + 2 * tc) = pack_bf2(o_acc[g][nt][2] * inv_b, o_acc[g][nt][3] * inv_b);
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(32) k_hy4_q_rope_inplace(
     __nv_bfloat16* __restrict__ q_raw,
     const int* __restrict__ d_rope_pos,
@@ -2139,6 +2985,19 @@ inline void ensure_mla_tc_smem() {
     cudaFuncSetAttribute(k_hy4_mla_prefill_tc<true,  KvFmt::FP8>,  cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
     cudaFuncSetAttribute(k_hy4_mla_prefill_tc<true,  KvFmt::INT4>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
     cudaFuncSetAttribute(k_hy4_mla_prefill_tc<false, KvFmt::BF16>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_swa_mq_tc,                            cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_h4<true,  KvFmt::BF16, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_h4<true,  KvFmt::FP8,  4>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_h4<true,  KvFmt::INT4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_h4<false, KvFmt::BF16, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_TC_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_2cta<true,  KvFmt::BF16, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_2CTA_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_2cta<true,  KvFmt::FP8,  1>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_2CTA_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_2cta<true,  KvFmt::INT4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_2CTA_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_2cta<false, KvFmt::BF16, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_2CTA_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_2cta<true,  KvFmt::BF16, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_2CTA_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_2cta<true,  KvFmt::FP8,  2>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_2CTA_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_2cta<true,  KvFmt::INT4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_2CTA_SMEM);
+    cudaFuncSetAttribute(k_hy4_mla_prefill_tc_2cta<false, KvFmt::BF16, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, MLA_2CTA_SMEM);
 }
 
 __global__ void __launch_bounds__(256) k_hy4_mla_split_reduce(
@@ -2323,6 +3182,72 @@ __global__ void __launch_bounds__(128) k_hy4_q_absorb_rope_mx8(
     }
 }
 
+// 0-ULP bit-exact SMEM-cached __ldcs BF16 Q-absorb + RoPE (16 rows/CTA, 4x fewer q_raw loads!).
+template <int MAX_M, bool EXACT_M>
+__global__ void __launch_bounds__(128) k_hy4_q_absorb_rope_smallm_v2(
+    const __nv_bfloat16* __restrict__ q_raw,
+    const __nv_bfloat16* __restrict__ w_uk_t,
+    const int* __restrict__ d_rope_pos,
+    const int3* __restrict__ d_mrope,
+    __nv_bfloat16* __restrict__ q_full,
+    int M, int nh, float theta) {
+    const int h = blockIdx.x;
+    if (h >= nh) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int eff_M = EXACT_M ? MAX_M : M;
+
+    __shared__ uint4 s_q[MAX_M][24];
+    for (int idx = tid; idx < eff_M * 24; idx += 128) {
+        const int m = idx / 24;
+        const int k = idx % 24;
+        const uint4* qm = reinterpret_cast<const uint4*>(
+            q_raw + (static_cast<size_t>(m) * nh + h) * geom::QK_HEAD);
+        s_q[m][k] = __ldg(qm + k);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int c = blockIdx.y * 16 + r * 4 + warp;
+        if (c < geom::KV_LORA) {
+            float acc[MAX_M];
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+            if (lane < 24) {
+                const uint4 bv = __ldcs(reinterpret_cast<const uint4*>(
+                    w_uk_t + (static_cast<size_t>(h) * geom::KV_LORA + c) * geom::QK_NOPE) + lane);
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (EXACT_M || m < M) acc[m] = dot_bf16x8(s_q[m][lane], bv);
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (EXACT_M || m < M) {
+                    const float s = warp_sum(acc[m]);
+                    if (lane == 0) q_full[(static_cast<size_t>(m) * nh + h) * geom::KVA + c] = __float2bfloat16(s);
+                }
+            }
+        }
+    }
+    if (blockIdx.y == 0 && warp == 0) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (EXACT_M || m < M) {
+                const __nv_bfloat16* src = q_raw + (static_cast<size_t>(m) * nh + h) * geom::QK_HEAD + geom::QK_NOPE;
+                float x0 = __bfloat162float(src[2 * lane]);
+                float x1 = __bfloat162float(src[2 * lane + 1]);
+                hy4_rope_pair(x0, x1, hy4_mrope_axis_pos(d_rope_pos[m], d_mrope, m, lane), lane, theta);
+                __nv_bfloat16* dst = q_full + (static_cast<size_t>(m) * nh + h) * geom::KVA + geom::KV_LORA;
+                dst[2 * lane]     = __float2bfloat16(x0);
+                dst[2 * lane + 1] = __float2bfloat16(x1);
+            }
+        }
+    }
+}
+
 inline void launch_q_absorb_rope_smallm(const __nv_bfloat16* q_raw, const mx8::LinW& w_uk_t,
                                         const int* d_rope_pos, const int3* d_mrope, __nv_bfloat16* q_full,
                                         int M, int nh, float theta, cudaStream_t st) {
@@ -2341,13 +3266,27 @@ inline void launch_q_absorb_rope_smallm(const __nv_bfloat16* q_raw, const mx8::L
             else if (nm <= 8) k_hy4_q_absorb_rope_mx8<8> <<<grid, 128, 0, st>>>(qr, w_uk_t.mx8.q, w_uk_t.mx8.sc, dp, dm, qf, nm, nh, theta);
             else              k_hy4_q_absorb_rope_mx8<12><<<grid, 128, 0, st>>>(qr, w_uk_t.mx8.q, w_uk_t.mx8.sc, dp, dm, qf, nm, nh, theta);
         } else {
-            const dim3 grid(nh, geom::KV_LORA / 4);
-            if (nm <= 1)      k_hy4_q_absorb_rope_smallm<1> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
-            else if (nm <= 2) k_hy4_q_absorb_rope_smallm<2> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
-            else if (nm <= 4) k_hy4_q_absorb_rope_smallm<4> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
-            else if (nm <= 6) k_hy4_q_absorb_rope_smallm<6> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
-            else if (nm <= 8) k_hy4_q_absorb_rope_smallm<8> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
-            else              k_hy4_q_absorb_rope_smallm<12><<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+            static const bool use_v2 = hy4opt::get_bool("HY4_OPT_ATTN_V2", true);
+            if (use_v2) {
+                const dim3 grid(nh, geom::KV_LORA / 16);
+                if      (nm == 1) k_hy4_q_absorb_rope_smallm_v2<1,  true> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm == 2) k_hy4_q_absorb_rope_smallm_v2<2,  true> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm == 3) k_hy4_q_absorb_rope_smallm_v2<3,  true> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm == 4) k_hy4_q_absorb_rope_smallm_v2<4,  true> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm == 5) k_hy4_q_absorb_rope_smallm_v2<5,  true> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm == 6) k_hy4_q_absorb_rope_smallm_v2<6,  true> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm == 7) k_hy4_q_absorb_rope_smallm_v2<7,  true> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm == 8) k_hy4_q_absorb_rope_smallm_v2<8,  true> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else              k_hy4_q_absorb_rope_smallm_v2<12, false><<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+            } else {
+                const dim3 grid(nh, geom::KV_LORA / 4);
+                if (nm <= 1)      k_hy4_q_absorb_rope_smallm<1> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm <= 2) k_hy4_q_absorb_rope_smallm<2> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm <= 4) k_hy4_q_absorb_rope_smallm<4> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm <= 6) k_hy4_q_absorb_rope_smallm<6> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else if (nm <= 8) k_hy4_q_absorb_rope_smallm<8> <<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+                else              k_hy4_q_absorb_rope_smallm<12><<<grid, 128, 0, st>>>(qr, w_uk_t.bf16, dp, dm, qf, nm, nh, theta);
+            }
         }
     }
 }
@@ -2468,6 +3407,64 @@ __global__ void __launch_bounds__(128) k_hy4_v_expand_gate_mx8(
     }
 }
 
+// 0-ULP bit-exact SMEM-cached __ldcs BF16 V-expand + Sigmoid Gate (16 rows/CTA, 4x fewer u_h loads!).
+template <int MAX_M, bool EXACT_M>
+__global__ void __launch_bounds__(128) k_hy4_v_expand_gate_smallm_v2(
+    const __nv_bfloat16* __restrict__ u_h,
+    const __nv_bfloat16* __restrict__ w_uv,
+    const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* __restrict__ attn_out,
+    int M_stride, int m0, int nm, int nh) {
+    const int h = blockIdx.x;
+    if (h >= nh) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int eff_M = EXACT_M ? MAX_M : nm;
+
+    __shared__ uint4 s_u[MAX_M][64];
+    for (int idx = tid; idx < eff_M * 64; idx += 128) {
+        const int m = idx >> 6;
+        const int k = idx & 63;
+        const uint4* um = reinterpret_cast<const uint4*>(
+            u_h + (static_cast<size_t>(h) * M_stride + (m0 + m)) * geom::KV_LORA);
+        s_u[m][k] = __ldg(um + k);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int d = blockIdx.y * 16 + r * 4 + warp;
+        if (d < geom::V_HEAD) {
+            const uint4* wrow = reinterpret_cast<const uint4*>(
+                w_uv + (static_cast<size_t>(h) * geom::V_HEAD + d) * geom::KV_LORA);
+            const uint4 b0 = __ldcs(wrow + lane);
+            const uint4 b1 = __ldcs(wrow + lane + 32);
+
+            float acc[MAX_M];
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (EXACT_M || m < nm) {
+                    acc[m] = dot_bf16x8(s_u[m][lane], b0) + dot_bf16x8(s_u[m][lane + 32], b1);
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (EXACT_M || m < nm) {
+                    const float s = warp_sum(acc[m]);
+                    if (lane == 0) {
+                        const size_t oidx = (static_cast<size_t>(m0 + m) * nh + h) * geom::V_HEAD + d;
+                        const float vbf = __bfloat162float(__float2bfloat16(s));
+                        const float g = __bfloat162float(gate[oidx]);
+                        const float sg = __bfloat162float(__float2bfloat16(sigmoid_f(g)));
+                        attn_out[oidx] = __float2bfloat16(vbf * sg);
+                    }
+                }
+            }
+        }
+    }
+}
+
 inline void launch_v_expand_gate_smallm(const __nv_bfloat16* u_h, const mx8::LinW& w_uv,
                                         const __nv_bfloat16* gate, __nv_bfloat16* attn_out,
                                         int M, int nh, cudaStream_t st) {
@@ -2482,13 +3479,27 @@ inline void launch_v_expand_gate_smallm(const __nv_bfloat16* u_h, const mx8::Lin
             else if (nm <= 8) k_hy4_v_expand_gate_mx8<8> <<<grid, 128, 0, st>>>(u_h, w_uv.mx8.q, w_uv.mx8.sc, gate, attn_out, M, m0, nm, nh);
             else              k_hy4_v_expand_gate_mx8<12><<<grid, 128, 0, st>>>(u_h, w_uv.mx8.q, w_uv.mx8.sc, gate, attn_out, M, m0, nm, nh);
         } else {
-            const dim3 grid(nh, geom::V_HEAD / 4);
-            if (nm <= 1)      k_hy4_v_expand_gate_smallm<1> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
-            else if (nm <= 2) k_hy4_v_expand_gate_smallm<2> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
-            else if (nm <= 4) k_hy4_v_expand_gate_smallm<4> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
-            else if (nm <= 6) k_hy4_v_expand_gate_smallm<6> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
-            else if (nm <= 8) k_hy4_v_expand_gate_smallm<8> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
-            else              k_hy4_v_expand_gate_smallm<12><<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+            static const bool use_v2 = hy4opt::get_bool("HY4_OPT_ATTN_V2", true);
+            if (use_v2) {
+                const dim3 grid(nh, geom::V_HEAD / 16);
+                if      (nm == 1) k_hy4_v_expand_gate_smallm_v2<1,  true> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm == 2) k_hy4_v_expand_gate_smallm_v2<2,  true> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm == 3) k_hy4_v_expand_gate_smallm_v2<3,  true> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm == 4) k_hy4_v_expand_gate_smallm_v2<4,  true> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm == 5) k_hy4_v_expand_gate_smallm_v2<5,  true> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm == 6) k_hy4_v_expand_gate_smallm_v2<6,  true> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm == 7) k_hy4_v_expand_gate_smallm_v2<7,  true> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm == 8) k_hy4_v_expand_gate_smallm_v2<8,  true> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else              k_hy4_v_expand_gate_smallm_v2<12, false><<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+            } else {
+                const dim3 grid(nh, geom::V_HEAD / 4);
+                if (nm <= 1)      k_hy4_v_expand_gate_smallm<1> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm <= 2) k_hy4_v_expand_gate_smallm<2> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm <= 4) k_hy4_v_expand_gate_smallm<4> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm <= 6) k_hy4_v_expand_gate_smallm<6> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else if (nm <= 8) k_hy4_v_expand_gate_smallm<8> <<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+                else              k_hy4_v_expand_gate_smallm<12><<<grid, 128, 0, st>>>(u_h, w_uv.bf16, gate, attn_out, M, m0, nm, nh);
+            }
         }
     }
 }
@@ -2548,8 +3559,11 @@ inline void attn_forward(cublasHandle_t blas, const AttnWeights& w, AttnScratch&
     int max_seg_len = 0;
     for (int s = 0; s < nsegs; ++s) max_seg_len = std::max(max_seg_len, segs[s].len);
     const bool will_use_sparse = (w.is_dsa && max_pos_in_step >= geom::IDX_TOPK);
+    static const bool opt_bf16_fa256 = hy4opt::get_bool("HY4_OPT_BF16_FA256", false);
+    const bool has_uk_for_fa = w.w_uk.is_mx8() || (opt_bf16_fa256 && w.w_uk_t.bf16 != nullptr);
+    const bool has_uv_for_fa = w.w_uv.is_mx8() || (opt_bf16_fa256 && w.w_uv.bf16 != nullptr);
     bool use_expanded_fa = (!will_use_sparse) && (max_seg_len >= 16) && (nsegs > 0) &&
-                           w.w_uk.is_mx8() && w.w_uv.is_mx8() && (sc.max_M > 0);
+                           has_uk_for_fa && has_uv_for_fa && (sc.max_M > 0);
     if (use_expanded_fa) {
         const size_t qf_el = static_cast<size_t>(sc.max_M) * sc.max_nh * geom::KVA;
         const size_t uh_el = static_cast<size_t>(sc.max_M) * sc.max_nh * geom::KV_LORA;
@@ -2590,7 +3604,13 @@ inline void attn_forward(cublasHandle_t blas, const AttnWeights& w, AttnScratch&
             &beta,
             sc.q_abs_h, CUDA_R_16BF, geom::KV_LORA, static_cast<long long>(M) * geom::KV_LORA,
             nh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        k_hy4_q_abs_scatter<<<M * nh, 256, 0, st>>>(sc.q_abs_h, sc.q_full, M, nh);
+        static const int opt_pf_mode_chk = hy4opt::get_int("HY4_OPT_MLA_PF_MODE", 2);
+        const bool will_pf_direct = (opt_pf_mode_chk > 0) && (!will_use_sparse) && (max_seg_len >= 16) &&
+                                    ((opt_pf_mode_chk == 1) || ((opt_pf_mode_chk == 2) && ((nh & 1) == 0)) || ((opt_pf_mode_chk == 4) && ((nh & 3) == 0)));
+        const bool will_h32_path = (will_use_sparse || max_seg_len < 16) && (nh >= 32) && (M >= 16);
+        if (!will_pf_direct && !will_h32_path) {
+            k_hy4_q_abs_scatter<<<M * nh, 256, 0, st>>>(sc.q_abs_h, sc.q_full, M, nh);
+        }
     }
 
     // 2. Write KV latent into paged DSA pool (BF16 / FP8 / INT4) or SWA ring (BF16)
@@ -2725,6 +3745,10 @@ inline void attn_forward(cublasHandle_t blas, const AttnWeights& w, AttnScratch&
             if (w.w_uk.is_mx8()) {
                 mx8::dequant_to_bf16(w.w_uk.mx8, sc.kv_b_tmp, st);
                 uk_bf16 = sc.kv_b_tmp;
+            } else if (!uk_bf16) {
+                k_hy4_transpose_w_uk_t<<<dim3(geom::QK_NOPE / 32, geom::KV_LORA / 32, nh), dim3(32, 8), 0, st>>>(
+                    w.w_uk_t.bf16, sc.kv_b_tmp, nh);
+                uk_bf16 = sc.kv_b_tmp;
             }
             linear_bf16(blas, c_kv_buf, uk_bf16, k_nope_buf, N_kv, nh * geom::QK_NOPE, geom::KV_LORA, st);
             const __nv_bfloat16* uv_bf16 = w.w_uv.bf16;
@@ -2746,27 +3770,94 @@ inline void attn_forward(cublasHandle_t blas, const AttnWeights& w, AttnScratch&
             }
         }
     } else if (can_prefill_tc) {
+        static const int opt_pf_mode = hy4opt::get_int("HY4_OPT_MLA_PF_MODE", 2);
+        const __nv_bfloat16* q_abs_ptr = (M > 12) ? sc.q_abs_h : nullptr;
         for (int s = 0; s < nsegs; ++s) {
             if (segs[s].len <= 0) continue;
-            const dim3 grid((segs[s].len + 15) / 16, nh);
-            if (w.is_dsa) {
-                if (dsa_kv->fmt == KvFmt::FP8) {
-                    k_hy4_mla_prefill_tc<true, KvFmt::FP8><<<grid, 256, MLA_TC_SMEM, st>>>(
-                        sc.q_full, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
-                        M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
-                } else if (dsa_kv->fmt == KvFmt::INT4) {
-                    k_hy4_mla_prefill_tc<true, KvFmt::INT4><<<grid, 256, MLA_TC_SMEM, st>>>(
-                        sc.q_full, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
-                        M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+            if (opt_pf_mode == 1) {
+                const dim3 grid((segs[s].len + 15) / 16, nh);
+                if (w.is_dsa) {
+                    if (dsa_kv->fmt == KvFmt::FP8) {
+                        k_hy4_mla_prefill_tc_2cta<true, KvFmt::FP8, 1><<<grid, 256, MLA_2CTA_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    } else if (dsa_kv->fmt == KvFmt::INT4) {
+                        k_hy4_mla_prefill_tc_2cta<true, KvFmt::INT4, 1><<<grid, 256, MLA_2CTA_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    } else {
+                        k_hy4_mla_prefill_tc_2cta<true, KvFmt::BF16, 1><<<grid, 256, MLA_2CTA_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    }
                 } else {
-                    k_hy4_mla_prefill_tc<true, KvFmt::BF16><<<grid, 256, MLA_TC_SMEM, st>>>(
-                        sc.q_full, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
-                        M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    k_hy4_mla_prefill_tc_2cta<false, KvFmt::BF16, 1><<<grid, 256, MLA_2CTA_SMEM, st>>>(
+                        sc.q_full, q_abs_ptr, w.sinks, reinterpret_cast<const uint8_t*>(swa_kv->ring), nullptr, sc.u_h,
+                        M, nh, swa_kv->ring_len, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                }
+            } else if (opt_pf_mode == 2 && ((nh & 1) == 0)) {
+                const dim3 grid((segs[s].len + 15) / 16, nh >> 1);
+                if (w.is_dsa) {
+                    if (dsa_kv->fmt == KvFmt::FP8) {
+                        k_hy4_mla_prefill_tc_2cta<true, KvFmt::FP8, 2><<<grid, 256, MLA_2CTA_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    } else if (dsa_kv->fmt == KvFmt::INT4) {
+                        k_hy4_mla_prefill_tc_2cta<true, KvFmt::INT4, 2><<<grid, 256, MLA_2CTA_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    } else {
+                        k_hy4_mla_prefill_tc_2cta<true, KvFmt::BF16, 2><<<grid, 256, MLA_2CTA_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    }
+                } else {
+                    k_hy4_mla_prefill_tc_2cta<false, KvFmt::BF16, 2><<<grid, 256, MLA_2CTA_SMEM, st>>>(
+                        sc.q_full, q_abs_ptr, w.sinks, reinterpret_cast<const uint8_t*>(swa_kv->ring), nullptr, sc.u_h,
+                        M, nh, swa_kv->ring_len, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                }
+            } else if (opt_pf_mode == 4 && ((nh & 3) == 0)) {
+                const dim3 grid((segs[s].len + 15) / 16, nh >> 2);
+                if (w.is_dsa) {
+                    if (dsa_kv->fmt == KvFmt::FP8) {
+                        k_hy4_mla_prefill_tc_h4<true, KvFmt::FP8, 4><<<grid, 256, MLA_TC_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    } else if (dsa_kv->fmt == KvFmt::INT4) {
+                        k_hy4_mla_prefill_tc_h4<true, KvFmt::INT4, 4><<<grid, 256, MLA_TC_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    } else {
+                        k_hy4_mla_prefill_tc_h4<true, KvFmt::BF16, 4><<<grid, 256, MLA_TC_SMEM, st>>>(
+                            sc.q_full, q_abs_ptr, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    }
+                } else {
+                    k_hy4_mla_prefill_tc_h4<false, KvFmt::BF16, 4><<<grid, 256, MLA_TC_SMEM, st>>>(
+                        sc.q_full, q_abs_ptr, w.sinks, reinterpret_cast<const uint8_t*>(swa_kv->ring), nullptr, sc.u_h,
+                        M, nh, swa_kv->ring_len, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
                 }
             } else {
-                k_hy4_mla_prefill_tc<false, KvFmt::BF16><<<grid, 256, MLA_TC_SMEM, st>>>(
-                    sc.q_full, w.sinks, reinterpret_cast<const uint8_t*>(swa_kv->ring), nullptr, sc.u_h,
-                    M, nh, swa_kv->ring_len, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                const dim3 grid((segs[s].len + 15) / 16, nh);
+                if (w.is_dsa) {
+                    if (dsa_kv->fmt == KvFmt::FP8) {
+                        k_hy4_mla_prefill_tc<true, KvFmt::FP8><<<grid, 256, MLA_TC_SMEM, st>>>(
+                            sc.q_full, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    } else if (dsa_kv->fmt == KvFmt::INT4) {
+                        k_hy4_mla_prefill_tc<true, KvFmt::INT4><<<grid, 256, MLA_TC_SMEM, st>>>(
+                            sc.q_full, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    } else {
+                        k_hy4_mla_prefill_tc<true, KvFmt::BF16><<<grid, 256, MLA_TC_SMEM, st>>>(
+                            sc.q_full, w.sinks, dsa_kv->kv_pool, d_page_table, sc.u_h,
+                            M, nh, max_pps, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                    }
+                } else {
+                    k_hy4_mla_prefill_tc<false, KvFmt::BF16><<<grid, 256, MLA_TC_SMEM, st>>>(
+                        sc.q_full, w.sinks, reinterpret_cast<const uint8_t*>(swa_kv->ring), nullptr, sc.u_h,
+                        M, nh, swa_kv->ring_len, segs[s].slot, segs[s].row0, segs[s].pos0, segs[s].len);
+                }
             }
         }
     } else {
@@ -2787,30 +3878,41 @@ inline void attn_forward(cublasHandle_t blas, const AttnWeights& w, AttnScratch&
                 NS = std::min(MLA_MAX_SPLITS, std::max(1, want / std::max(1, M)));
             }
         }
-        const bool use_h32 = (nh >= 32) && ((M >= 16) || (M * (nh >> 5) * NS >= 48));
-        if (use_h32) {
+        static const bool opt_swa_mq = hy4opt::get_bool("HY4_OPT_SWA_MQ", false);
+        const bool use_swa_mq = opt_swa_mq && (!w.is_dsa) && (nsegs == 1) && (M >= 2) && (M <= 8) && ((nh & 1) == 0);
+        static const int opt_swa_mq_ns = hy4opt::get_int("HY4_OPT_SWA_MQ_NS", 1);
+        if (use_swa_mq && opt_swa_mq_ns > 1 && max_pos_in_step + 1 >= 256) {
+            NS = std::min(MLA_MAX_SPLITS, std::max(NS, opt_swa_mq_ns));
+        }
+        const bool use_h32 = (!use_swa_mq) && (nh >= 32) && ((M >= 16) || (M * (nh >> 5) * NS >= 48));
+        const __nv_bfloat16* q_abs_h32 = (M > 12) ? sc.q_abs_h : nullptr;
+        if (use_swa_mq) {
+            k_hy4_mla_swa_mq_tc<<<(nh >> 1) * NS, 256, MLA_TC_SMEM, st>>>(
+                sc.q_full, w.sinks, reinterpret_cast<const uint8_t*>(swa_kv->ring), d_slot, d_pos,
+                sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, swa_kv->ring_len, NS);
+        } else if (use_h32) {
             const int n_hg32 = nh >> 5;
             if (w.is_dsa) {
                 if (dsa_kv->fmt == KvFmt::FP8) {
                     k_hy4_mla_decode_tc_h32<true, KvFmt::FP8><<<M * n_hg32 * NS, 256, MLA_H32_SMEM, st>>>(
                         sc.q_full, w.sinks, dsa_kv->kv_pool, d_slot, d_pos, d_page_table,
                         use_sparse_sel ? sc.sel_grp : nullptr, use_sparse_sel ? sc.sel_cnt : nullptr,
-                        sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, max_pps, NS);
+                        sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, max_pps, NS, q_abs_h32);
                 } else if (dsa_kv->fmt == KvFmt::INT4) {
                     k_hy4_mla_decode_tc_h32<true, KvFmt::INT4><<<M * n_hg32 * NS, 256, MLA_H32_SMEM, st>>>(
                         sc.q_full, w.sinks, dsa_kv->kv_pool, d_slot, d_pos, d_page_table,
                         use_sparse_sel ? sc.sel_grp : nullptr, use_sparse_sel ? sc.sel_cnt : nullptr,
-                        sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, max_pps, NS);
+                        sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, max_pps, NS, q_abs_h32);
                 } else {
                     k_hy4_mla_decode_tc_h32<true, KvFmt::BF16><<<M * n_hg32 * NS, 256, MLA_H32_SMEM, st>>>(
                         sc.q_full, w.sinks, dsa_kv->kv_pool, d_slot, d_pos, d_page_table,
                         use_sparse_sel ? sc.sel_grp : nullptr, use_sparse_sel ? sc.sel_cnt : nullptr,
-                        sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, max_pps, NS);
+                        sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, max_pps, NS, q_abs_h32);
                 }
             } else {
                 k_hy4_mla_decode_tc_h32<false, KvFmt::BF16><<<M * n_hg32 * NS, 256, MLA_H32_SMEM, st>>>(
                     sc.q_full, w.sinks, reinterpret_cast<const uint8_t*>(swa_kv->ring), d_slot, d_pos, nullptr,
-                    nullptr, nullptr, sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, swa_kv->ring_len, NS);
+                    nullptr, nullptr, sc.u_h, sc.split_m, sc.split_l, sc.split_o, M, nh, swa_kv->ring_len, NS, q_abs_h32);
             }
         } else if (w.is_dsa) {
             if (dsa_kv->fmt == KvFmt::FP8) {

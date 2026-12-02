@@ -91,6 +91,42 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
     if (use_dfly) {
         h.dfl_kv = dfly_k;
         h.dfl_multi = true;
+        const bool opt_adaptive = (c.engine.o.nr == 1 && c.engine.opt_head2_dfly && c.engine.head2.ready()) &&
+                                  hy4opt::get_bool("HY4_OPT_ADAPTIVE", true);
+        const bool opt_allow_k0 = hy4opt::get_bool("HY4_OPT_ALLOW_K0", false);
+        if (opt_adaptive) {
+            h.dfl_spec.on = true;
+            h.dfl_spec.levels.clear();
+            if (opt_allow_k0) h.dfl_spec.levels.push_back(0);
+            for (int k = 1; k <= dfly_k; ++k) h.dfl_spec.levels.push_back(k);
+            h.dfl_spec.draft_round = hy4opt::get_double("HY4_OPT_DRAFT_MS", 8.7);
+            double tt[9] = {0.0, 51.0, 56.0, 60.0, 64.0, 68.0, 71.5, 74.5, 77.5};
+            if (const char* tb = hy4opt::get("HY4_OPT_TABLE"); tb && tb[0]) {
+                int idx = 1;
+                const char* p = tb;
+                while (*p && idx <= 8) {
+                    char* end = nullptr;
+                    double v = std::strtod(p, &end);
+                    if (end == p) break;
+                    tt[idx++] = v;
+                    p = end;
+                    while (*p == ',' || *p == ' ') ++p;
+                }
+            }
+            for (int r = 0; r <= g6rt::SpecLen::KX + 1; ++r) h.dfl_spec.table[r] = tt[r];
+            static const double bmid[g6rt::SpecLen::NB] = {0.08, 0.30, 0.50, 0.675, 0.815, 0.915, 0.97, 0.995};
+            double bn_init = hy4opt::get_double("HY4_OPT_BUCKET_N", 6.0);
+            h.dfl_spec.prior = 2.0;
+            for (int j = 1; j <= g6rt::SpecLen::KX; ++j) {
+                for (int b = 0; b < g6rt::SpecLen::NB; ++b) {
+                    h.dfl_spec.bn[j][b] = bn_init;
+                    h.dfl_spec.bk[j][b] = bn_init * bmid[b];
+                }
+            }
+        }
+        double vcap = hy4opt::get_double("HY4_OPT_VERIFY_CAP", knob::dfl_verify_cap());
+        if (vcap > 0.0) h.dfl_verify_cap = vcap;
+
         h.dispatch.dfl_ok = [&](int q) { return q >= 0 && q < slots; };
         h.dispatch.dfl_start = [&](int) -> int { return 0; };
         h.dispatch.dfl = [&](const s2::DflReq& r, const Sampling& samp) -> s2::DflDrafts {
@@ -116,10 +152,12 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
             if (K <= 0) return o;
             hy4rt::RowSample sm{samp.inv_temp, samp.top_p, samp.seed, uint32_t(anchor + 1)};
             std::vector<hy4rt::RowOut> dro;
+            std::vector<float> greedy_lps;
             const bool want_lp = (samp.inv_temp > 0.f);
             std::vector<int> drafts = c.engine.dfly_propose(
                 q, r.tok0, anchor, snap_off, K,
-                want_lp ? &sm : nullptr, want_lp ? &dro : nullptr);
+                want_lp ? &sm : nullptr, want_lp ? &dro : nullptr,
+                (!want_lp && h.dfl_spec.on) ? &greedy_lps : nullptr);
             for (int i = 0; i < K && i + 1 < s2::DFL_B; ++i) {
                 o.tok[i + 1] = drafts[size_t(i)];
                 float lp = 0.0f;
@@ -127,6 +165,8 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
                     for (const auto& cd : dro[size_t(i)].top) {
                         if (cd.id == drafts[size_t(i)]) { lp = cd.logit - dro[size_t(i)].lse; break; }
                     }
+                } else if (!want_lp && i < int(greedy_lps.size())) {
+                    lp = greedy_lps[size_t(i)];
                 }
                 o.lp[i + 1] = lp;
             }
@@ -177,10 +217,12 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
             if (items.empty() || K_batch <= 0) return;
 
             std::vector<std::vector<hy4rt::RowOut>> dro;
+            std::vector<std::vector<float>> greedy_lps;
             auto all_drafts = c.engine.dfly_propose_batch(
                 items, K_batch,
                 any_want_lp ? sm_vec.data() : nullptr,
-                any_want_lp ? &dro : nullptr);
+                any_want_lp ? &dro : nullptr,
+                (!any_want_lp && h.dfl_spec.on) ? &greedy_lps : nullptr);
 
             for (size_t b = 0; b < items.size(); ++b) {
                 const size_t oi = orig_idx[b];
@@ -194,14 +236,17 @@ inline void serve_hy4(Hy4Context c, const BootstrapConfig& bc, int chunk) {
                         for (const auto& cd : dro[b][size_t(t)].top) {
                             if (cd.id == tok) { lp = cd.logit - dro[b][size_t(t)].lse; break; }
                         }
+                    } else if (!want_lp_b && b < greedy_lps.size() && t < int(greedy_lps[b].size())) {
+                        lp = greedy_lps[b][size_t(t)];
                     }
                     out_arr[oi].lp[t + 1] = lp;
                 }
             }
         };
         if (c.rank == 0) {
-            std::fprintf(stderr, "# hy4 s2: built-in 0.85B DFly2 enabled (K=%d, multi=1, kv=%s, mx8=%d)\n",
-                         dfly_k, hy4rt::kv_fmt_name(c.engine.o.kv_fmt), c.engine.o.mx8_dense ? 1 : 0);
+            std::fprintf(stderr, "# hy4 s2: built-in 0.85B DFly2 enabled (K=%d, multi=1, adaptive=%d, k0=%d, cap=%.2f, kv=%s, mx8=%d)\n",
+                         dfly_k, h.dfl_spec.on ? 1 : 0, opt_allow_k0 ? 1 : 0, h.dfl_verify_cap,
+                         hy4rt::kv_fmt_name(c.engine.o.kv_fmt), c.engine.o.mx8_dense ? 1 : 0);
         }
     }
 

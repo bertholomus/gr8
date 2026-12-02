@@ -20,6 +20,7 @@
 #include <vector>
 #include "../model_geom_hy4.h"
 #include "hy4_hc.cuh"
+#include "hy4_nvfp4.cuh"
 
 namespace hy4 {
 namespace mx8 {
@@ -35,11 +36,13 @@ struct Mx8Mat {
     bool ready() const { return q != nullptr && sc != nullptr && N > 0 && K > 0; }
 };
 
-// Unified linear weight descriptor: either native MXFP8 or exact BF16 (rollback).
+// Unified linear weight descriptor: native NVFP4 (DFly2 drafter only), MXFP8, or exact BF16.
 struct LinW {
     const __nv_bfloat16* bf16 = nullptr;
     Mx8Mat mx8{};
+    nvfp4::Nvfp4Mat fp4{};
     bool is_mx8() const { return mx8.ready(); }
+    bool is_fp4() const { return fp4.ready(); }
     static LinW from_bf16(const __nv_bfloat16* p, int /*N*/, int /*K*/) {
         LinW w{};
         w.bf16 = p;
@@ -48,6 +51,11 @@ struct LinW {
     static LinW from_mx8(Mx8Mat m) {
         LinW w{};
         w.mx8 = m;
+        return w;
+    }
+    static LinW from_fp4(nvfp4::Nvfp4Mat m) {
+        LinW w{};
+        w.fp4 = m;
         return w;
     }
 };
@@ -698,20 +706,14 @@ inline void gemm_mx8_impl(const __nv_bfloat16* X, const uint8_t* x8, const Mx8Ma
                           const __nv_bfloat16* bias, void* C, int M, cudaStream_t st) {
     if (M <= 15 && X != nullptr) {
         const unsigned g = static_cast<unsigned>((B.N + 7) / 8);
-        if (M == 1)      k_hy4_mx8_gemv<1, true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 1, B.N, B.K);
-        else if (M == 2) k_hy4_mx8_gemv<2, true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 2, B.N, B.K);
-        else if (M == 4) k_hy4_mx8_gemv<4, true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 4, B.N, B.K);
-        else if (M == 6) k_hy4_mx8_gemv<6, true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 6, B.N, B.K);
-        else if (M == 8) k_hy4_mx8_gemv<8, true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 8, B.N, B.K);
-        else if (M <  8) k_hy4_mx8_gemv<8, false, OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, M, B.N, B.K);
-        else {
-            k_hy4_mx8_gemv<8, true, OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 8, B.N, B.K);
-            const int rem = M - 8;
-            void* C2 = OUT_F32
-                ? static_cast<void*>(static_cast<float*>(C) + static_cast<size_t>(8) * B.N)
-                : static_cast<void*>(static_cast<__nv_bfloat16*>(C) + static_cast<size_t>(8) * B.N);
-            k_hy4_mx8_gemv<8, false, OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X + static_cast<size_t>(8) * B.K, B.q, B.sc, bias, C2, rem, B.N, B.K);
-        }
+        if      (M == 1)  k_hy4_mx8_gemv<1,  true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 1,  B.N, B.K);
+        else if (M == 2)  k_hy4_mx8_gemv<2,  true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 2,  B.N, B.K);
+        else if (M == 4)  k_hy4_mx8_gemv<4,  true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 4,  B.N, B.K);
+        else if (M == 6)  k_hy4_mx8_gemv<6,  true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 6,  B.N, B.K);
+        else if (M == 8)  k_hy4_mx8_gemv<8,  true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 8,  B.N, B.K);
+        else if (M <  8)  k_hy4_mx8_gemv<8,  false, OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, M,  B.N, B.K);
+        else if (M == 12) k_hy4_mx8_gemv<12, true,  OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, 12, B.N, B.K);
+        else              k_hy4_mx8_gemv<15, false, OUT_F32, HAS_BIAS><<<g, 128, 0, st>>>(X, B.q, B.sc, bias, C, M,  B.N, B.K);
         return;
     }
     if constexpr (!OUT_F32 && !HAS_BIAS) {
@@ -802,13 +804,78 @@ inline void gemm_mx8_impl(const __nv_bfloat16* X, const uint8_t* x8, const Mx8Ma
     }
 }
 
-// Unified linear dispatch: uses MXFP8 when B.is_mx8(), else exact BF16 (small-M GEMV or cuBLAS).
+// Persistent fused MXFP8 LM-head GEMV + block-local argmax (grid=(256, B), block=128).
+__global__ void __launch_bounds__(128) k_hy4_mx8_lmhead_argmax(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ Bq,
+    const uint8_t* __restrict__ Bsc,
+    float* __restrict__ out_max_v,
+    int* __restrict__ out_max_i,
+    int N, int K) {
+    const int b = blockIdx.y;
+    const int hwarp = threadIdx.x >> 4;
+    const int hlane = threadIdx.x & 15;
+    const int K16 = K >> 4;
+    const int NB = K >> 5;
+    const uint4* xm = reinterpret_cast<const uint4*>(X + static_cast<size_t>(b) * K);
+
+    float best_v = -1e30f;
+    int best_i = 0;
+
+    for (int o = blockIdx.x * 8 + hwarp; o < N; o += gridDim.x * 8) {
+        const uint4* qrow = reinterpret_cast<const uint4*>(Bq + static_cast<size_t>(o) * K);
+        const uint8_t* srow = Bsc + static_cast<size_t>(o) * NB;
+        float acc = 0.0f;
+        int i = hlane;
+        uint4 wv = (i < K16) ? __ldcs(qrow + i) : make_uint4(0, 0, 0, 0);
+        uint8_t sv = (i < K16) ? __ldcs(srow + (i >> 1)) : 127u;
+        for (; i < K16; i += 16) {
+            const int ni = i + 16;
+            uint4 wv_next;
+            uint8_t sv_next = 127u;
+            if (ni < K16) {
+                wv_next = __ldcs(qrow + ni);
+                sv_next = __ldcs(srow + (ni >> 1));
+            }
+            const float sc = __uint_as_float(static_cast<uint32_t>(sv) << 23);
+            float2 wf[8];
+            fp8x4_unpack(wv.x, wf[0], wf[1]);
+            fp8x4_unpack(wv.y, wf[2], wf[3]);
+            fp8x4_unpack(wv.z, wf[4], wf[5]);
+            fp8x4_unpack(wv.w, wf[6], wf[7]);
+            acc = fmaf(sc, dot_bf16x16(__ldg(xm + 2 * i), __ldg(xm + 2 * i + 1), wf), acc);
+            wv = wv_next;
+            sv = sv_next;
+        }
+        const float tot = h16_sum(acc);
+        if (hlane == 0 && tot > best_v) { best_v = tot; best_i = o; }
+    }
+    __shared__ float sv_sm[8];
+    __shared__ int si_sm[8];
+    if (hlane == 0) { sv_sm[hwarp] = best_v; si_sm[hwarp] = best_i; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = sv_sm[0];
+        int bi = si_sm[0];
+        #pragma unroll
+        for (int k = 1; k < 8; ++k) {
+            if (sv_sm[k] > bv) { bv = sv_sm[k]; bi = si_sm[k]; }
+        }
+        out_max_v[static_cast<size_t>(b) * gridDim.x + blockIdx.x] = bv;
+        out_max_i[static_cast<size_t>(b) * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
+// Unified linear dispatch: uses NVFP4 (DFly2 drafter), MXFP8, or exact BF16.
 // When prequant_x8 != nullptr and M >= 16, reuses already-quantized x8 (zero redundant quantization!).
 inline void linear_w(cublasHandle_t blas, const __nv_bfloat16* A, const LinW& W,
                      __nv_bfloat16* C, int M, int N, int K,
                      uint8_t* x8_scratch, const uint8_t* prequant_x8, cudaStream_t st,
                      const __nv_bfloat16* bias = nullptr) {
-    if (W.is_mx8()) {
+    if (W.is_fp4()) {
+        if (bias) nvfp4::gemm_nvfp4_impl<false, true> (A, W.fp4, bias, C, M, st);
+        else      nvfp4::gemm_nvfp4_impl<false, false>(A, W.fp4, nullptr, C, M, st);
+    } else if (W.is_mx8()) {
         const uint8_t* x8 = prequant_x8;
         if (M >= 16 && x8 == nullptr) {
             bf16_to_mx8_a(A, x8_scratch, M, K, st, /*allow_lt=*/(bias == nullptr && W.mx8.sc_lt != nullptr));
@@ -824,7 +891,9 @@ inline void linear_w(cublasHandle_t blas, const __nv_bfloat16* A, const LinW& W,
 inline void linear_w_f32(cublasHandle_t blas, const __nv_bfloat16* A, const LinW& W,
                          float* C, int M, int N, int K,
                          uint8_t* x8_scratch, const uint8_t* prequant_x8, cudaStream_t st) {
-    if (W.is_mx8()) {
+    if (W.is_fp4()) {
+        nvfp4::gemm_nvfp4_impl<true, false>(A, W.fp4, nullptr, C, M, st);
+    } else if (W.is_mx8()) {
         const uint8_t* x8 = prequant_x8;
         if (M >= 16 && x8 == nullptr) {
             bf16_to_mx8_a(A, x8_scratch, M, K, st, /*allow_lt=*/false);

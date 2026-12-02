@@ -467,7 +467,14 @@ int main(int argc, char** argv) {
     o.nr = G6_NR;
     o.rank0 = rank;
     o.nloc = 1;
-    const int eff_dfly_k = std::max(1, dfly_tokens_set ? dfly_tokens : static_cast<int>(knob::hy4_dfly_tokens()));
+    int eff_dfly_k = std::max(1, dfly_tokens_set ? dfly_tokens : static_cast<int>(knob::hy4_dfly_tokens()));
+    const bool opt_adapt_m4 = hy4opt::get_bool("HY4_OPT_ADAPTIVE", true);
+    int opt_max_k = std::max(1, std::min(7, hy4opt::get_int("HY4_OPT_DFLY_MAX_K", 7)));
+    if (G6_NR == 1 && opt_adapt_m4 && eff_dfly_k >= 5 && opt_max_k > eff_dfly_k) {
+        eff_dfly_k = opt_max_k;
+        dfly_tokens = opt_max_k;
+        dfly_tokens_set = true;
+    }
     o.slots = s2_sessions;
     o.max_rows = std::max({chunk, prefill, s2_sessions * (eff_dfly_k + 1), 16});
     o.cap = cap;

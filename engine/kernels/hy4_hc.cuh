@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cmath>
 #include "../model_geom_hy4.h"
+#include "hy4_opt_cfg.h"
 
 namespace hy4 {
 
@@ -160,12 +161,117 @@ __global__ void __launch_bounds__(128) k_hy4_bf16_gemv_smallm(
     }
 }
 
+// 0-ULP bit-exact SMEM-A-cached, 8-warp/CTA, __ldcs + L2-prefetched BF16 small-M GEMV.
+// Matches k_hy4_bf16_gemv_smallm 128-uint4 loop bit-for-bit in IEEE-754 FP32!
+template <int MAX_M, bool EXACT_M, bool OUT_F32 = false, bool HAS_BIAS = false, bool STREAM_B = true>
+__global__ void __launch_bounds__(256) k_hy4_bf16_gemv_smem_v2(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    const __nv_bfloat16* __restrict__ bias,
+    void* __restrict__ C,
+    int M, int N, int K) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n = blockIdx.x * 8 + warp;
+    const int K8 = K >> 3;
+    const uint4* brow = (n < N) ? reinterpret_cast<const uint4*>(B + static_cast<size_t>(n) * K) : nullptr;
+
+    __shared__ uint4 s_A[MAX_M][128];
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    const int eff_M = EXACT_M ? MAX_M : M;
+    const int tot = eff_M * 128;
+    int base = 0;
+    for (; base + 128 <= K8; base += 128) {
+        if (brow && base + 256 <= K8) {
+            const uint4* pf = brow + base + 128 + lane;
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(pf));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(pf + 32));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(pf + 64));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(pf + 96));
+        }
+        for (int idx = tid; idx < tot; idx += 256) {
+            const int m = idx >> 7;
+            const int k = idx & 127;
+            s_A[m][k] = __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(m) * K) + base + k);
+        }
+        __syncthreads();
+        if (brow) {
+            const int i = base + lane;
+            const uint4 b0 = STREAM_B ? __ldcs(brow + i)      : __ldg(brow + i);
+            const uint4 b1 = STREAM_B ? __ldcs(brow + i + 32) : __ldg(brow + i + 32);
+            const uint4 b2 = STREAM_B ? __ldcs(brow + i + 64) : __ldg(brow + i + 64);
+            const uint4 b3 = STREAM_B ? __ldcs(brow + i + 96) : __ldg(brow + i + 96);
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (EXACT_M || m < M) {
+                    acc[m] += dot_bf16x8(s_A[m][lane], b0) + dot_bf16x8(s_A[m][lane + 32], b1)
+                            + dot_bf16x8(s_A[m][lane + 64], b2) + dot_bf16x8(s_A[m][lane + 96], b3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (brow) {
+        for (int i = base + lane; i < K8; i += 32) {
+            const uint4 bv = STREAM_B ? __ldcs(brow + i) : __ldg(brow + i);
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (EXACT_M || m < M) {
+                    const uint4 av = reinterpret_cast<const uint4*>(A + static_cast<size_t>(m) * K)[i];
+                    acc[m] += dot_bf16x8(av, bv);
+                }
+            }
+        }
+        const float bv_bias = HAS_BIAS ? __bfloat162float(bias[n]) : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (EXACT_M || m < M) {
+                const float s = warp_sum(acc[m]) + bv_bias;
+                if (lane == 0) {
+                    if constexpr (OUT_F32) static_cast<float*>(C)[static_cast<size_t>(m) * N + n] = s;
+                    else static_cast<__nv_bfloat16*>(C)[static_cast<size_t>(m) * N + n] = __float2bfloat16(s);
+                }
+            }
+        }
+    }
+}
+
 template <bool OUT_F32 = false, bool HAS_BIAS = false>
 inline void launch_bf16_gemv_smallm(const __nv_bfloat16* A, const __nv_bfloat16* B,
                                     void* C, int M, int N, int K, cudaStream_t st,
                                     const __nv_bfloat16* bias = nullptr) {
+    static const bool use_v2 = hy4opt::get_bool("HY4_OPT_BF16_V2", true);
+    static const bool stream_all = hy4opt::get_bool("HY4_OPT_BF16_STREAM", true);
+    const bool use_stream = (OUT_F32 && N >= 16384) || (stream_all && (static_cast<size_t>(N) * K >= (1ull << 20)));
+    if (use_v2 && M >= 2 && N >= 512 && K >= 1024) {
+        const int grid8 = (N + 7) / 8;
+        if (use_stream) {
+            if      (M == 2) k_hy4_bf16_gemv_smem_v2<2,  true,  OUT_F32, HAS_BIAS, true><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 3) k_hy4_bf16_gemv_smem_v2<3,  true,  OUT_F32, HAS_BIAS, true><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 4) k_hy4_bf16_gemv_smem_v2<4,  true,  OUT_F32, HAS_BIAS, true><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 5) k_hy4_bf16_gemv_smem_v2<5,  true,  OUT_F32, HAS_BIAS, true><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 6) k_hy4_bf16_gemv_smem_v2<6,  true,  OUT_F32, HAS_BIAS, true><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 7) k_hy4_bf16_gemv_smem_v2<7,  true,  OUT_F32, HAS_BIAS, true><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 8) k_hy4_bf16_gemv_smem_v2<8,  true,  OUT_F32, HAS_BIAS, true><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else             k_hy4_bf16_gemv_smem_v2<12, false, OUT_F32, HAS_BIAS, true><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+        } else {
+            if      (M == 2) k_hy4_bf16_gemv_smem_v2<2,  true,  OUT_F32, HAS_BIAS, false><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 3) k_hy4_bf16_gemv_smem_v2<3,  true,  OUT_F32, HAS_BIAS, false><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 4) k_hy4_bf16_gemv_smem_v2<4,  true,  OUT_F32, HAS_BIAS, false><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 5) k_hy4_bf16_gemv_smem_v2<5,  true,  OUT_F32, HAS_BIAS, false><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 6) k_hy4_bf16_gemv_smem_v2<6,  true,  OUT_F32, HAS_BIAS, false><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 7) k_hy4_bf16_gemv_smem_v2<7,  true,  OUT_F32, HAS_BIAS, false><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else if (M == 8) k_hy4_bf16_gemv_smem_v2<8,  true,  OUT_F32, HAS_BIAS, false><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+            else             k_hy4_bf16_gemv_smem_v2<12, false, OUT_F32, HAS_BIAS, false><<<grid8, 256, 0, st>>>(A, B, bias, C, M, N, K);
+        }
+        return;
+    }
     const int grid = (N + 3) / 4;
-    if (OUT_F32 && N >= 16384) {
+    if (use_stream) {
         if (M <= 1)      k_hy4_bf16_gemv_smallm<1,  OUT_F32, HAS_BIAS, true><<<grid, 128, 0, st>>>(A, B, bias, C, M, N, K);
         else if (M <= 2) k_hy4_bf16_gemv_smallm<2,  OUT_F32, HAS_BIAS, true><<<grid, 128, 0, st>>>(A, B, bias, C, M, N, K);
         else if (M <= 4) k_hy4_bf16_gemv_smallm<4,  OUT_F32, HAS_BIAS, true><<<grid, 128, 0, st>>>(A, B, bias, C, M, N, K);
