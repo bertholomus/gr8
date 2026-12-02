@@ -23,6 +23,8 @@
 #include "../kernels/hy4_moe.cuh"
 #include "../kernels/hy4_dfly.cuh"
 #include "../kernels/ink2_head.cuh"
+#include "../kernels/hy4_opt_cfg.h"
+#include "../kernels/hy4_head2.cuh"
 #include "hy4_vision.cuh"
 #include "image_input.h"
 #include "../loader/g6pack.h"
@@ -535,8 +537,9 @@ struct Engine {
     bool has_dfly = false;
     int dfly_w_max = 0;
     int dfly_snap_cap = 0;
-    std::vector<std::unique_ptr<Image>> dfly_img;     // kept only when !mx8_dense
-    std::vector<hy4::mx8::Mx8Arena> dfly_mx8_arena;   // MXFP8 DFly2 weights (~0.81 GiB!)
+    std::vector<std::unique_ptr<Image>> dfly_img;     // kept only when dfly_quant == bf16
+    std::vector<hy4::mx8::Mx8Arena> dfly_mx8_arena;   // MXFP8 DFly2 weights
+    std::vector<hy4::nvfp4::Nvfp4Arena> dfly_fp4_arena; // NVFP4 DFly2 weights (lossless drafter-only quant!)
     std::vector<__nv_bfloat16*> dfly_perm_bf16;       // tiny permanent DFly2 norms/gate (~144 KiB!)
     std::vector<float*> dfly_sinks_f32;               // 5 * nh_loc FP32 sinks
     std::vector<hy4::dfly::RankWeights> dfly_w;
@@ -565,6 +568,11 @@ struct Engine {
     hy4::DenseMlpScratch dense_sc{};
     hy4::MoeScratch moe_sc{};
 
+    hy4::Hy4Head2 head2;
+    hy4::Hy4Head2Scratch head2_sc{};
+    bool opt_head2_target = false;
+    bool opt_head2_dfly = false;
+
     int head_cap = 0;
     float* head_logits = nullptr;
     uint8_t* head_dev_pkt = nullptr;
@@ -589,9 +597,10 @@ struct Engine {
         int idx_bucket = 0;
         bool snap = false;
         bool save_tk = false;
+        bool single_slot = false;
         bool operator<(const GraphKey& r) const {
-            return std::tie(M, big_kv, sparse, idx_bucket, snap, save_tk) <
-                   std::tie(r.M, r.big_kv, r.sparse, r.idx_bucket, r.snap, r.save_tk);
+            return std::tie(M, big_kv, sparse, idx_bucket, snap, save_tk, single_slot) <
+                   std::tie(r.M, r.big_kv, r.sparse, r.idx_bucket, r.snap, r.save_tk, r.single_slot);
         }
     };
     struct SegGraph {
@@ -1054,6 +1063,27 @@ struct Engine {
             // dense_tmp is destroyed here -> cudaFree BF16 dense slab BEFORE DFly2 / KV pool!
         }
 
+        // 4b. Optional shared 2-bit screen + exact BF16 rescore table for TP=1 lm_head (110.6 MiB, bit-exact top-256!)
+        {
+            const bool want_h2 = (o.nr == 1 && o.nloc == 1) && hy4opt::get_bool("HY4_OPT_HEAD2", true);
+            opt_head2_target = want_h2 && hy4opt::get_bool("HY4_OPT_HEAD2_TARGET", true);
+            opt_head2_dfly   = want_h2 && hy4opt::get_bool("HY4_OPT_HEAD2_DFLY", true);
+            if (want_h2 && (opt_head2_target || opt_head2_dfly)) {
+                const size_t h2b = hy4::build_hy4_head2(lm_head[0], v_rows[0], v_lo[0], head2, stream);
+                if (h2b > 0) {
+                    head2_sc.cand       = dalloc<int>(size_t(8) * hy4::Hy4Head2::SL_TRUNK);
+                    head2_sc.cl         = dalloc<float>(size_t(8) * hy4::Hy4Head2::SL_TRUNK);
+                    head2_sc.tail_dsum  = dalloc<double>(size_t(8));
+                    head2_sc.screen_max = dalloc<float>(size_t(8));
+                    std::fprintf(stderr, "# rank %d: Hy4Head2 ready (%.1f MiB, target=%d, dfly=%d)\n",
+                                 o.rank0, h2b / double(1ull << 20), opt_head2_target ? 1 : 0, opt_head2_dfly ? 1 : 0);
+                } else {
+                    opt_head2_target = false;
+                    opt_head2_dfly = false;
+                }
+            }
+        }
+
         // 5. Stage 3: Optional built-in 0.85B DFly2 speculative drafter
         const bool dfly_exists = std::filesystem::exists(release_dir + "/dense/exlr8-dfly.safetensors") ||
                                  std::filesystem::exists(release_dir + "/exlr8-dfly.safetensors");
@@ -1063,8 +1093,20 @@ struct Engine {
             dfly_lm_head.resize(size_t(o.nloc));
             dfly_img.resize(size_t(o.nloc));
             dfly_mx8_arena.resize(size_t(o.nloc));
+            dfly_fp4_arena.resize(size_t(o.nloc));
             dfly_perm_bf16.assign(size_t(o.nloc), nullptr);
             dfly_sinks_f32.assign(size_t(o.nloc), nullptr);
+
+            // Runtime drafter-only precision selector (100% lossless: target verifies every draft token!).
+            // Values: "fp4" (default: NVFP4 body, MXFP8 w_uk/w_uv), "mx8_fp4head", "mx8", "bf16".
+            const char* dq_env = hy4opt::get("HY4_OPT_DFLY_QUANT");
+            const std::string dq_mode = (dq_env && dq_env[0]) ? std::string(dq_env) : std::string("fp4");
+            const bool dfly_use_bf16 = (dq_mode == "bf16");
+            const bool dfly_body_fp4 = (dq_mode == "fp4");
+            const bool dfly_skip_qhead = (o.nr == 1 && opt_head2_dfly && head2.ready());
+            const bool dfly_head_fp4 = !dfly_skip_qhead && (dq_mode == "fp4" || dq_mode == "mx8_fp4head");
+            const bool dfly_head_mx8 = !dfly_skip_qhead && ((dq_mode == "mx8") || (dfly_use_bf16 && o.mx8_dense && knob::hy4_dfly_mx8_head()));
+            const bool dfly_body_mx8 = (dq_mode == "mx8" || dq_mode == "mx8_fp4head") || (dfly_use_bf16 && o.mx8_dense);
 
             const int df_nh = hy4::dfly::HEADS / o.nr;
             const int df_i  = hy4::dfly::MLP_I / o.nr;
@@ -1074,8 +1116,9 @@ struct Engine {
                 const Image& dm = *tmp;
                 auto& rw = dfly_w[size_t(i)];
                 auto& dar = dfly_mx8_arena[size_t(i)];
+                auto& far = dfly_fp4_arena[size_t(i)];
 
-                // Copy small permanent DFly2 norms/gate/conf (~144 KiB) so we can free the 1.58 GiB BF16 slab when MX8=1!
+                // Copy small permanent DFly2 norms/gate/conf (~144 KiB) so we can free the 1.58 GiB BF16 slab!
                 const size_t perm_el = 6 * geom::HID + (geom::HID + 8) + 256 +
                                        size_t(hy4::dfly::NUM_LAYERS) * (3 * geom::HID + geom::QA + geom::KV_LORA);
                 dfly_perm_bf16[size_t(i)] = dalloc<__nv_bfloat16>(perm_el);
@@ -1099,33 +1142,47 @@ struct Engine {
                 rw.conf_w         = copy_perm("dfly.conf.w", geom::HID);
                 rw.conf_b         = copy_perm("dfly.conf.b", 1);
 
-                if (o.mx8_dense) {
-                    dar.reserve(geom::HID, 2 * geom::HID); // mtp_eh_proj
-                    dar.reserve(hy4::dfly::HC_I, 2 * geom::HID);
-                    dar.reserve(hy4::dfly::HC_I, 2 * geom::HID);
-                    dar.reserve(geom::HID, hy4::dfly::HC_I);
-                    for (int d = 0; d < hy4::dfly::NUM_LAYERS; ++d) {
-                        dar.reserve(geom::QA, geom::HID);
-                        dar.reserve(df_nh * geom::QK_HEAD, geom::QA);
-                        dar.reserve(geom::KVA, geom::HID);
-                        dar.reserve(df_nh * geom::KV_LORA, geom::QK_NOPE);
-                        dar.reserve(df_nh * geom::V_HEAD, geom::KV_LORA);
-                        dar.reserve(df_nh * geom::V_HEAD, geom::HID);
-                        dar.reserve(geom::HID, df_nh * geom::V_HEAD);
-                        dar.reserve(df_i, geom::HID);
-                        dar.reserve(df_i, geom::HID);
-                        dar.reserve(geom::HID, df_i);
-                    }
-                    if (knob::hy4_dfly_mx8_head()) dar.reserve(v_rows[size_t(i)], geom::HID);
-                    if (!dar.alloc()) die("dfly_mx8_arena cudaMalloc failed");
+                auto res_body = [&](int N, int K) {
+                    if (dfly_body_fp4) far.reserve(N, K);
+                    else if (dfly_body_mx8) dar.reserve(N, K);
+                };
+                auto res_kvb = [&](int N, int K) {
+                    if (dfly_body_fp4 || dfly_body_mx8) dar.reserve(N, K);
+                };
+                res_body(geom::HID, 2 * geom::HID); // mtp_eh_proj
+                res_body(hy4::dfly::HC_I, 2 * geom::HID);
+                res_body(hy4::dfly::HC_I, 2 * geom::HID);
+                res_body(geom::HID, hy4::dfly::HC_I);
+                for (int d = 0; d < hy4::dfly::NUM_LAYERS; ++d) {
+                    res_body(geom::QA, geom::HID);
+                    res_body(df_nh * geom::QK_HEAD, geom::QA);
+                    res_body(geom::KVA, geom::HID);
+                    res_kvb(df_nh * geom::KV_LORA, geom::QK_NOPE);
+                    res_kvb(df_nh * geom::V_HEAD, geom::KV_LORA);
+                    res_body(df_nh * geom::V_HEAD, geom::HID);
+                    res_body(geom::HID, df_nh * geom::V_HEAD);
+                    res_body(df_i, geom::HID);
+                    res_body(df_i, geom::HID);
+                    res_body(geom::HID, df_i);
                 }
+                if (dfly_head_fp4) far.reserve(v_rows[size_t(i)], geom::HID);
+                else if (dfly_head_mx8) dar.reserve(v_rows[size_t(i)], geom::HID);
+                if (!dar.alloc()) die("dfly_mx8_arena cudaMalloc failed");
+                if (!far.alloc()) die("dfly_fp4_arena cudaMalloc failed");
 
                 auto bind_df = [&](const __nv_bfloat16* src, int N, int K) -> hy4::mx8::LinW {
-                    if (o.mx8_dense) return hy4::mx8::LinW::from_mx8(dar.add(src, N, K, stream));
+                    if (dfly_body_fp4) return hy4::mx8::LinW::from_fp4(far.add(src, N, K, stream));
+                    if (dfly_body_mx8) return hy4::mx8::LinW::from_mx8(dar.add(src, N, K, stream));
+                    return hy4::mx8::LinW::from_bf16(src, N, K);
+                };
+                auto bind_kvb = [&](const __nv_bfloat16* src, int N, int K) -> hy4::mx8::LinW {
+                    if (dfly_body_fp4 || dfly_body_mx8) return hy4::mx8::LinW::from_mx8(dar.add(src, N, K, stream));
                     return hy4::mx8::LinW::from_bf16(src, N, K);
                 };
 
-                if (o.mx8_dense && knob::hy4_dfly_mx8_head()) {
+                if (dfly_head_fp4) {
+                    dfly_lm_head[size_t(i)] = hy4::mx8::LinW::from_fp4(far.add(lm_head[size_t(i)], v_rows[size_t(i)], geom::HID, stream));
+                } else if (dfly_head_mx8) {
                     dfly_lm_head[size_t(i)] = hy4::mx8::LinW::from_mx8(dar.add(lm_head[size_t(i)], v_rows[size_t(i)], geom::HID, stream));
                 } else {
                     dfly_lm_head[size_t(i)] = hy4::mx8::LinW::from_bf16(lm_head[size_t(i)], v_rows[size_t(i)], geom::HID);
@@ -1161,17 +1218,18 @@ struct Engine {
                     __nv_bfloat16* w_uk_t = kv_b;
                     __nv_bfloat16* w_uv   = kv_b + static_cast<size_t>(df_nh) * geom::KV_LORA * geom::QK_NOPE;
                     hy4::k_hy4_unpack_kv_b<<<df_nh * geom::KVB_HEAD, 256, 0, stream>>>(kv_b_tmp, w_uk_t, w_uv, df_nh);
-                    lw.w_uk_t = bind_df(w_uk_t, df_nh * geom::KV_LORA, geom::QK_NOPE);
-                    lw.w_uv   = bind_df(w_uv,   df_nh * geom::V_HEAD,  geom::KV_LORA);
+                    lw.w_uk_t = bind_kvb(w_uk_t, df_nh * geom::KV_LORA, geom::QK_NOPE);
+                    lw.w_uv   = bind_kvb(w_uv,   df_nh * geom::V_HEAD,  geom::KV_LORA);
 
                     lw.mlp_gate = bind_df(dm.get<__nv_bfloat16>(dname(d, "mlp.gate_proj")), df_i, geom::HID);
                     lw.mlp_up   = bind_df(dm.get<__nv_bfloat16>(dname(d, "mlp.up_proj")),   df_i, geom::HID);
                     lw.mlp_down = bind_df(dm.get<__nv_bfloat16>(dname(d, "mlp.down_proj")), geom::HID, df_i);
                 }
                 HY4_CK(cudaStreamSynchronize(stream));
-                if (o.mx8_dense) {
-                    std::fprintf(stderr, "# rank %d: DFly2 drafter ready in MXFP8 (%.2f GiB, K=%d)\n",
-                                 o.rank0 + i, dar.total_bytes / double(1ull << 30), o.dfly_tokens);
+                if (dfly_body_fp4 || dfly_body_mx8) {
+                    std::fprintf(stderr, "# rank %d: DFly2 drafter ready in %s (fp4=%.2f GiB + mx8=%.2f GiB, K=%d)\n",
+                                 o.rank0 + i, dq_mode.c_str(),
+                                 far.total_bytes / double(1ull << 30), dar.total_bytes / double(1ull << 30), o.dfly_tokens);
                 } else {
                     dfly_img[size_t(i)] = std::move(tmp);
                     std::fprintf(stderr, "# rank %d: DFly2 drafter ready in BF16 (%.2f GiB, K=%d)\n",
@@ -1327,6 +1385,7 @@ struct Engine {
             dfly_sc.hc_up      = dalloc<__nv_bfloat16>(size_t(o.slots) * hy4::dfly::HC_I);
             dfly_sc.d_q_pos    = dalloc<int>(size_t(dfly_snap_cap));
             dfly_sc.d_draft_id = dalloc<int>(size_t(dfly_snap_cap));
+            dfly_sc.d_draft_lp = dalloc<float>(size_t(dfly_snap_cap));
             dfly_sc.d_max_v    = dalloc<float>(size_t(o.slots) * 256);
             dfly_sc.d_max_i    = dalloc<int>(size_t(o.slots) * 256);
             dfly_sc.d_meta     = dalloc<hy4::dfly::DflyGraphMeta>(size_t(o.slots));
@@ -1510,10 +1569,12 @@ struct Engine {
         if (!capture_mode) prof_mark(prof.hc_ms);
 
         // 4c. Attention (per local rank)
+        static const bool opt_fixed_ns = hy4opt::get_bool("HY4_OPT_FIXED_NS", true);
         const int g_ns = capture_mode
             ? ((max_pos + 1 < 256) ? 1
-               : (y.is_dsa && max_pos >= geom::IDX_TOPK) ? std::max(1, 16 / M)
-                                                         : std::max(1, 8 / M))
+               : (y.is_dsa && max_pos >= geom::IDX_TOPK)
+                     ? ((opt_fixed_ns && o.nr == 1 && M >= 2 && M <= 8) ? 2 : std::max(1, 16 / M))
+                     : ((opt_fixed_ns && o.nr == 1 && M >= 2 && M <= 8) ? 1 : std::max(1, 8 / M)))
             : 0;
         for (int i = 0; i < o.nloc; ++i) {
             const int r = o.rank0 + i;
@@ -1670,13 +1731,13 @@ struct Engine {
         const bool snap_on = has_dfly && !skip_head;
         const bool use_graph_now = o.use_graphs && o.nr <= 2 && o.nloc == 1 && !o.profile &&
                                    o.dump_dir.empty() && !skip_head && !out_full_logits &&
-                                   vis_n == 0 && !mrope_ptr && !eng_mask_ptr && M <= 12;
+                                   vis_n == 0 && !mrope_ptr && !eng_mask_ptr && M <= hy4opt::get_int("HY4_OPT_GRAPH_MAX_M", 32);
 
         if (use_graph_now) {
             const bool is_big_kv = (max_pos + 1 >= 256);
             const bool is_sparse = (max_pos >= geom::IDX_TOPK);
             const int ib = idx_group_bucket(max_pos, max_groups);
-            const GraphKey gk{M, is_big_kv, is_sparse, ib, snap_on, save_verify_idx_tk};
+            const GraphKey gk{M, is_big_kv, is_sparse, ib, snap_on, save_verify_idx_tk, segs.size() == 1};
             auto& sg_entry = graphs[gk];
             static constexpr int SEG_LO[5] = {0, 1, 11, 21, 31};
             static constexpr int SEG_HI[5] = {1, 11, 21, 31, 42};
@@ -1707,8 +1768,13 @@ struct Engine {
                         if (snap_on) {
                             k_hy4_scatter_hidden<<<M, 256, 0, stream>>>(mixed_ln, d_snap_dst, dfly_target_hidden, M);
                         }
-                        hy4::linear_bf16_f32(blas, mixed_ln, lm_head[0], head_logits, M, v_rows[0], geom::HID, stream);
-                        ink2::k_ink2_head_pack<<<M, 256, 0, stream>>>(head_logits, v_rows[0], v_lo[0], o.nc, head_dev_pkt, rb);
+                        if (o.nr == 1 && opt_head2_target && head2.ready() && M <= hy4opt::get_int("HY4_OPT_HEAD2_MAX_M", 32)) {
+                            hy4::hy4_head2_pack_256(head2, lm_head[0], mixed_ln, head_logits, head2_sc,
+                                                    o.nc, head_dev_pkt, rb, M, stream);
+                        } else {
+                            hy4::linear_bf16_f32(blas, mixed_ln, lm_head[0], head_logits, M, v_rows[0], geom::HID, stream);
+                            ink2::k_ink2_head_pack<<<M, 256, 0, stream>>>(head_logits, v_rows[0], v_lo[0], o.nc, head_dev_pkt, rb);
+                        }
                     }
                     HY4_CK(cudaStreamEndCapture(stream, &gr));
                     HY4_CK(cudaGraphInstantiate(&sg_entry.exec[size_t(seg)], gr, nullptr, nullptr, 0));
@@ -1822,16 +1888,21 @@ struct Engine {
             if (out_full_logits) tmp.resize(size_t(head_cap) * vr);
             for (int m0 = 0; m0 < M; m0 += head_cap) {
                 const int mb = std::min(head_cap, M - m0);
-                hy4::linear_bf16_f32(blas, mixed_ln + size_t(m0) * geom::HID, lm_head[size_t(i)], head_logits, mb, vr, geom::HID, stream);
-                if (out_full_logits) {
-                    HY4_CK(cudaStreamSynchronize(stream));
-                    HY4_CK(cudaMemcpy(tmp.data(), head_logits, size_t(mb) * vr * sizeof(float), cudaMemcpyDeviceToHost));
-                    for (int m = 0; m < mb; ++m) {
-                        std::memcpy(out_full_logits->data() + size_t(m0 + m) * geom::VOCAB + v0,
-                                    tmp.data() + size_t(m) * vr, size_t(vr) * sizeof(float));
+                if (!out_full_logits && o.nr == 1 && opt_head2_target && head2.ready() && mb <= hy4opt::get_int("HY4_OPT_HEAD2_MAX_M", 32)) {
+                    hy4::hy4_head2_pack_256(head2, lm_head[size_t(i)], mixed_ln + size_t(m0) * geom::HID,
+                                            head_logits, head2_sc, o.nc, head_dev_pkt + size_t(m0) * rb, rb, mb, stream);
+                } else {
+                    hy4::linear_bf16_f32(blas, mixed_ln + size_t(m0) * geom::HID, lm_head[size_t(i)], head_logits, mb, vr, geom::HID, stream);
+                    if (out_full_logits) {
+                        HY4_CK(cudaStreamSynchronize(stream));
+                        HY4_CK(cudaMemcpy(tmp.data(), head_logits, size_t(mb) * vr * sizeof(float), cudaMemcpyDeviceToHost));
+                        for (int m = 0; m < mb; ++m) {
+                            std::memcpy(out_full_logits->data() + size_t(m0 + m) * geom::VOCAB + v0,
+                                        tmp.data() + size_t(m) * vr, size_t(vr) * sizeof(float));
+                        }
                     }
+                    ink2::k_ink2_head_pack<<<mb, 256, 0, stream>>>(head_logits, vr, v0, o.nc, head_dev_pkt + size_t(m0) * rb, rb);
                 }
-                ink2::k_ink2_head_pack<<<mb, 256, 0, stream>>>(head_logits, vr, v0, o.nc, head_dev_pkt + size_t(m0) * rb, rb);
             }
             HY4_CK(cudaMemcpyAsync(head_host_parts + static_cast<size_t>(r) * M * rb,
                                    head_dev_pkt, size_t(M) * rb, cudaMemcpyDeviceToHost, stream));
@@ -1865,7 +1936,8 @@ struct Engine {
     // `snap_off`: offset within slot's isolated snapshot slice [0..dfly_w_max-1] (0 after long prefill, kept-1 after verify).
     std::vector<int> dfly_propose(int slot, int bonus_tok, int anchor, int snap_off, int K,
                                   const RowSample* sm_base = nullptr,
-                                  std::vector<RowOut>* out_draft_rows = nullptr) {
+                                  std::vector<RowOut>* out_draft_rows = nullptr,
+                                  std::vector<float>* out_draft_lps = nullptr) {
         std::vector<int> drafts;
         if (!has_dfly || K <= 0) return drafts;
         const int W = K + 1;
@@ -1920,14 +1992,29 @@ struct Engine {
                     hy4::dfly::hidden_correction_step(
                         blas, dfly_w[0], dfly_sc, h_step, embed, 0, dfly_sc.d_draft_id + step,
                         mixed_ln, mx8_x8, stream);
-                    hy4::mx8::linear_w_f32(blas, mixed_ln, dfly_lm_head[0], head_logits, 1, v_rows[0], geom::HID, mx8_x8, nullptr, stream);
-                    hy4::dfly::k_dfly_argmax_p1<<<256, 256, 0, stream>>>(head_logits, dfly_sc.d_max_v, dfly_sc.d_max_i, v_rows[0]);
-                    if (o.nr == 1) {
-                        hy4::dfly::k_dfly_argmax_p2<<<1, 256, 0, stream>>>(dfly_sc.d_max_v, dfly_sc.d_max_i, dfly_sc.d_draft_id + step + 1, 256);
+                    if (o.nr == 1 && opt_head2_dfly && head2.ready()) {
+                        hy4::hy4_head2_dfly_argmax_lp(
+                            head2, lm_head[0], mixed_ln, head_logits, head2_sc,
+                            dfly_sc.d_draft_id + step + 1, dfly_sc.d_draft_lp + step + 1, 1, 1, stream);
                     } else {
-                        hy4::dfly::k_dfly_argmax_p2_pair<<<1, 256, 0, stream>>>(
-                            dfly_sc.d_max_v, dfly_sc.d_max_i, v_lo[0], dfly_sc.d_arg_pair, 256);
-                        on_dfly_argmax_tp2(coll++, dfly_sc.d_arg_pair, dfly_sc.d_draft_id + step + 1);
+                        if (dfly_lm_head[0].is_fp4()) {
+                            hy4::nvfp4::launch_nvfp4_lmhead_argmax(
+                                mixed_ln, dfly_lm_head[0].fp4, dfly_sc.d_max_v, dfly_sc.d_max_i, 1, stream);
+                        } else if (dfly_lm_head[0].is_mx8()) {
+                            hy4::mx8::k_hy4_mx8_lmhead_argmax<<<dim3(256, 1), 128, 0, stream>>>(
+                                mixed_ln, dfly_lm_head[0].mx8.q, dfly_lm_head[0].mx8.sc,
+                                dfly_sc.d_max_v, dfly_sc.d_max_i, v_rows[0], geom::HID);
+                        } else {
+                            hy4::mx8::linear_w_f32(blas, mixed_ln, dfly_lm_head[0], head_logits, 1, v_rows[0], geom::HID, mx8_x8, nullptr, stream);
+                            hy4::dfly::k_dfly_argmax_p1<<<256, 256, 0, stream>>>(head_logits, dfly_sc.d_max_v, dfly_sc.d_max_i, v_rows[0]);
+                        }
+                        if (o.nr == 1) {
+                            hy4::dfly::k_dfly_argmax_p2<<<1, 256, 0, stream>>>(dfly_sc.d_max_v, dfly_sc.d_max_i, dfly_sc.d_draft_id + step + 1, 256);
+                        } else {
+                            hy4::dfly::k_dfly_argmax_p2_pair<<<1, 256, 0, stream>>>(
+                                dfly_sc.d_max_v, dfly_sc.d_max_i, v_lo[0], dfly_sc.d_arg_pair, 256);
+                            on_dfly_argmax_tp2(coll++, dfly_sc.d_arg_pair, dfly_sc.d_draft_id + step + 1);
+                        }
                     }
                 }
             };
@@ -1950,6 +2037,12 @@ struct Engine {
             }
 
             HY4_CK(cudaMemcpyAsync(drafts.data(), dfly_sc.d_draft_id + 1, size_t(K) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            if (out_draft_lps) {
+                out_draft_lps->assign(size_t(K), 0.0f);
+                if (o.nr == 1 && opt_head2_dfly && head2.ready()) {
+                    HY4_CK(cudaMemcpyAsync(out_draft_lps->data(), dfly_sc.d_draft_lp + 1, size_t(K) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                }
+            }
             HY4_CK(cudaStreamSynchronize(stream));
             if (on_dfly_end) on_dfly_end();
         } else {
@@ -1980,8 +2073,13 @@ struct Engine {
                     const int r = o.rank0 + i;
                     const int vr = v_rows[size_t(i)];
                     const int v0 = v_lo[size_t(i)];
-                    hy4::mx8::linear_w_f32(blas, mixed_ln, dfly_lm_head[size_t(i)], head_logits, 1, vr, geom::HID, mx8_x8, nullptr, stream);
-                    ink2::k_ink2_head_pack<<<1, 256, 0, stream>>>(head_logits, vr, v0, o.nc, head_dev_pkt, rb);
+                    if (o.nr == 1 && opt_head2_dfly && head2.ready()) {
+                        hy4::hy4_head2_pack_256_dfly(head2, lm_head[size_t(i)], mixed_ln, head_logits, head2_sc,
+                                                     o.nc, head_dev_pkt, rb, 1, stream);
+                    } else {
+                        hy4::mx8::linear_w_f32(blas, mixed_ln, dfly_lm_head[size_t(i)], head_logits, 1, vr, geom::HID, mx8_x8, nullptr, stream);
+                        ink2::k_ink2_head_pack<<<1, 256, 0, stream>>>(head_logits, vr, v0, o.nc, head_dev_pkt, rb);
+                    }
                     HY4_CK(cudaMemcpyAsync(head_host_parts + static_cast<size_t>(r) * rb, head_dev_pkt, rb,
                                            cudaMemcpyDeviceToHost, stream));
                 }
@@ -2022,19 +2120,25 @@ struct Engine {
     std::vector<std::vector<int>> dfly_propose_batch(
         const std::vector<DflyBatchItem>& items, int K,
         const RowSample* sm_bases = nullptr,
-        std::vector<std::vector<RowOut>>* out_draft_rows = nullptr) {
+        std::vector<std::vector<RowOut>>* out_draft_rows = nullptr,
+        std::vector<std::vector<float>>* out_draft_lps = nullptr) {
         const int B = static_cast<int>(items.size());
         std::vector<std::vector<int>> all_drafts(static_cast<size_t>(B));
         if (!has_dfly || B <= 0 || K <= 0) return all_drafts;
 
         if (B == 1) {
             std::vector<RowOut> dro;
+            std::vector<float> dlp;
             all_drafts[0] = dfly_propose(
                 items[0].slot, items[0].bonus_tok, items[0].anchor, items[0].snap_off, K,
-                sm_bases, out_draft_rows ? &dro : nullptr);
+                sm_bases, out_draft_rows ? &dro : nullptr, out_draft_lps ? &dlp : nullptr);
             if (out_draft_rows) {
                 out_draft_rows->resize(1);
                 (*out_draft_rows)[0] = std::move(dro);
+            }
+            if (out_draft_lps) {
+                out_draft_lps->resize(1);
+                (*out_draft_lps)[0] = std::move(dlp);
             }
             return all_drafts;
         }
@@ -2098,16 +2202,31 @@ struct Engine {
                     hy4::dfly::hidden_correction_step_batch(
                         blas, dfly_w[0], dfly_sc, B, step + 1, W, embed,
                         dfly_sc.d_draft_id + step, W, mixed_ln, mx8_x8, stream);
-                    hy4::mx8::linear_w_f32(blas, mixed_ln, dfly_lm_head[0], head_logits, B, v_rows[0], geom::HID, mx8_x8, nullptr, stream);
-                    hy4::dfly::k_dfly_argmax_p1_batch<<<dim3(256, static_cast<unsigned>(B)), 256, 0, stream>>>(
-                        head_logits, dfly_sc.d_max_v, dfly_sc.d_max_i, v_rows[0]);
-                    if (o.nr == 1) {
-                        hy4::dfly::k_dfly_argmax_p2_batch<<<B, 256, 0, stream>>>(
-                            dfly_sc.d_max_v, dfly_sc.d_max_i, dfly_sc.d_draft_id + step + 1, W, 256);
+                    if (o.nr == 1 && opt_head2_dfly && head2.ready() && B <= 8) {
+                        hy4::hy4_head2_dfly_argmax_lp(
+                            head2, lm_head[0], mixed_ln, head_logits, head2_sc,
+                            dfly_sc.d_draft_id + step + 1, dfly_sc.d_draft_lp + step + 1, W, B, stream);
                     } else {
-                        hy4::dfly::k_dfly_argmax_p2_pair_batch<<<B, 256, 0, stream>>>(
-                            dfly_sc.d_max_v, dfly_sc.d_max_i, v_lo[0], dfly_sc.d_arg_pair, 256);
-                        on_dfly_argmax_tp2_batch(coll++, B, dfly_sc.d_arg_pair, dfly_sc.d_draft_id + step + 1, W);
+                        if (dfly_lm_head[0].is_fp4()) {
+                            hy4::nvfp4::launch_nvfp4_lmhead_argmax(
+                                mixed_ln, dfly_lm_head[0].fp4, dfly_sc.d_max_v, dfly_sc.d_max_i, B, stream);
+                        } else if (dfly_lm_head[0].is_mx8()) {
+                            hy4::mx8::k_hy4_mx8_lmhead_argmax<<<dim3(256, static_cast<unsigned>(B)), 128, 0, stream>>>(
+                                mixed_ln, dfly_lm_head[0].mx8.q, dfly_lm_head[0].mx8.sc,
+                                dfly_sc.d_max_v, dfly_sc.d_max_i, v_rows[0], geom::HID);
+                        } else {
+                            hy4::mx8::linear_w_f32(blas, mixed_ln, dfly_lm_head[0], head_logits, B, v_rows[0], geom::HID, mx8_x8, nullptr, stream);
+                            hy4::dfly::k_dfly_argmax_p1_batch<<<dim3(256, static_cast<unsigned>(B)), 256, 0, stream>>>(
+                                head_logits, dfly_sc.d_max_v, dfly_sc.d_max_i, v_rows[0]);
+                        }
+                        if (o.nr == 1) {
+                            hy4::dfly::k_dfly_argmax_p2_batch<<<B, 256, 0, stream>>>(
+                                dfly_sc.d_max_v, dfly_sc.d_max_i, dfly_sc.d_draft_id + step + 1, W, 256);
+                        } else {
+                            hy4::dfly::k_dfly_argmax_p2_pair_batch<<<B, 256, 0, stream>>>(
+                                dfly_sc.d_max_v, dfly_sc.d_max_i, v_lo[0], dfly_sc.d_arg_pair, 256);
+                            on_dfly_argmax_tp2_batch(coll++, B, dfly_sc.d_arg_pair, dfly_sc.d_draft_id + step + 1, W);
+                        }
                     }
                 }
             };
@@ -2131,12 +2250,21 @@ struct Engine {
             }
 
             std::vector<int> h_ids(static_cast<size_t>(M_dfly), 0);
+            std::vector<float> h_lps;
             HY4_CK(cudaMemcpyAsync(h_ids.data(), dfly_sc.d_draft_id, static_cast<size_t>(M_dfly) * sizeof(int),
                                    cudaMemcpyDeviceToHost, stream));
+            const bool copy_lps = (out_draft_lps != nullptr && o.nr == 1 && opt_head2_dfly && head2.ready() && B <= 8);
+            if (copy_lps) {
+                h_lps.assign(static_cast<size_t>(M_dfly), 0.0f);
+                HY4_CK(cudaMemcpyAsync(h_lps.data(), dfly_sc.d_draft_lp, static_cast<size_t>(M_dfly) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            }
             HY4_CK(cudaStreamSynchronize(stream));
+            if (out_draft_lps) out_draft_lps->assign(static_cast<size_t>(B), std::vector<float>(static_cast<size_t>(K), 0.0f));
             for (int b = 0; b < B; ++b) {
                 for (int step = 0; step < K; ++step) {
                     all_drafts[size_t(b)][size_t(step)] = h_ids[static_cast<size_t>(b * W + step + 1)];
+                    if (copy_lps) (*out_draft_lps)[size_t(b)][size_t(step)] = h_lps[static_cast<size_t>(b * W + step + 1)];
                 }
             }
             if (on_dfly_end) on_dfly_end();
@@ -2164,8 +2292,13 @@ struct Engine {
                     const int r = o.rank0 + i;
                     const int vr = v_rows[size_t(i)];
                     const int v0 = v_lo[size_t(i)];
-                    hy4::mx8::linear_w_f32(blas, mixed_ln, dfly_lm_head[size_t(i)], head_logits, B, vr, geom::HID, mx8_x8, nullptr, stream);
-                    ink2::k_ink2_head_pack<<<B, 256, 0, stream>>>(head_logits, vr, v0, o.nc, head_dev_pkt, rb);
+                    if (o.nr == 1 && opt_head2_dfly && head2.ready() && B <= 8) {
+                        hy4::hy4_head2_pack_256_dfly(head2, lm_head[size_t(i)], mixed_ln, head_logits, head2_sc,
+                                                     o.nc, head_dev_pkt, rb, B, stream);
+                    } else {
+                        hy4::mx8::linear_w_f32(blas, mixed_ln, dfly_lm_head[size_t(i)], head_logits, B, vr, geom::HID, mx8_x8, nullptr, stream);
+                        ink2::k_ink2_head_pack<<<B, 256, 0, stream>>>(head_logits, vr, v0, o.nc, head_dev_pkt, rb);
+                    }
                     HY4_CK(cudaMemcpyAsync(head_host_parts + static_cast<size_t>(r) * B * rb, head_dev_pkt,
                                            static_cast<size_t>(B) * rb, cudaMemcpyDeviceToHost, stream));
                 }

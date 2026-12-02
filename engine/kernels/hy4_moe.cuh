@@ -22,6 +22,7 @@
 #include "../model_geom_hy4.h"
 #include "hy4_hc.cuh"
 #include "hy4_mxfp8.cuh"
+#include "hy4_opt_cfg.h"
 
 namespace hy4 {
 
@@ -34,6 +35,32 @@ __device__ __forceinline__ __half2 as_h2(u32 v) { return *reinterpret_cast<__hal
 __device__ __forceinline__ u32 as_u32(__half2 h) { return *reinterpret_cast<u32*>(&h); }
 __device__ __forceinline__ u32 rd32_u8(const uint8_t* p) { return *reinterpret_cast<const u32*>(p); }
 __device__ __forceinline__ u64 rd64_u8(const uint8_t* p) { return *reinterpret_cast<const u64*>(p); }
+__device__ __forceinline__ void hy4_prefetch_l2(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+}
+__device__ __forceinline__ void hy4_prefetch_fc1_hb(const uint8_t* mw, int hb, int bits, int warp, int lane) {
+    const uint8_t* grp = mw + static_cast<size_t>(hb) * (2048 * bits);
+    if (bits == 4) {
+        hy4_prefetch_l2(grp + warp * 1024 + lane * 16);
+        hy4_prefetch_l2(grp + warp * 1024 + 512 + lane * 16);
+    } else {
+        const uint8_t* nt = grp + warp * (256 * bits);
+        hy4_prefetch_l2(nt + lane * 8);
+        if (bits >= 2) hy4_prefetch_l2(nt + 256 + lane * 8);
+        if (bits >= 3) hy4_prefetch_l2(nt + 512 + lane * 8);
+    }
+}
+__device__ __forceinline__ void hy4_prefetch_fc2_nt(const uint8_t* mw, int n_tile, int bits, int lane) {
+    const uint8_t* nt = mw + static_cast<size_t>(n_tile) * (256 * bits);
+    if (bits == 4) {
+        hy4_prefetch_l2(nt + lane * 16);
+        hy4_prefetch_l2(nt + 512 + lane * 16);
+    } else {
+        hy4_prefetch_l2(nt + lane * 8);
+        if (bits >= 2) hy4_prefetch_l2(nt + 256 + lane * 8);
+        if (bits >= 3) hy4_prefetch_l2(nt + 512 + lane * 8);
+    }
+}
 
 __device__ __forceinline__ void mma16816_f16(float (&c)[4], u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -1052,7 +1079,7 @@ __global__ void __launch_bounds__(256) k_hy4_routed_reduce(
     #pragma unroll
     for (int k = 0; k < geom::TOPK; ++k) {
         const size_t r = static_cast<size_t>(m) * geom::TOPK + k;
-        const float4 v = src[r * EH4 + d4];
+        const float4 v = __ldcs(src + r * EH4 + d4);
         a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
     }
     uint2 ov;
@@ -1677,8 +1704,8 @@ __global__ void __launch_bounds__(512) k_hy4_moe_build_groups_pf(
 // Wave 5 Fused Gate+Up Single-x_had-Load Routed FC1 (up to GMAX = NSLICES*8 tokens per weight decode!).
 // Loads x_had ONCE per hb into sm.x_sm, applies v1b_g/v1b_u in FP32 after mma16816 (higher precision, 2x less x_had reads,
 // 2x fewer barriers, 17.9 KB smem, 0 bytes stack, hardware ldmatrix.m8n8.x2!).
-template <int NSLICES>
-__global__ void __launch_bounds__(256) k_hy4_routed_fc1_grpN(
+template <int NSLICES, bool PIPE = false>
+__global__ void __launch_bounds__(256, 2) k_hy4_routed_fc1_grpN(
     const __half* __restrict__ x_had,
     const int* __restrict__ d_n_groups,
     const int* __restrict__ grp_exp,
@@ -1734,7 +1761,13 @@ __global__ void __launch_bounds__(256) k_hy4_routed_fc1_grpN(
         cu[s][0] = cu[s][1] = cu[s][2] = cu[s][3] = 0.0f;
     }
 
+    if constexpr (PIPE) {
+        hy4_prefetch_fc1_hb(mw_g, 0, kg, warp, lane);
+    }
     for (int hb = 0; hb < geom::EHB; ++hb) {
+        if constexpr (PIPE) {
+            hy4_prefetch_fc1_hb(mw_u, hb, ku, warp, lane);
+        }
         for (int w = warp; w < pad_cnt; w += 8) {
             const uint2 xv = (w < cnt) ? *reinterpret_cast<const uint2*>(
                 x_had + (static_cast<size_t>(s_tok[w]) * geom::EHB + hb) * 128 + lane * 4)
@@ -1756,6 +1789,9 @@ __global__ void __launch_bounds__(256) k_hy4_routed_fc1_grpN(
             for (int i = 0; i < 4; ++i) cg[s][i] = fmaf(c_loc[s][i], sc_g, cg[s][i]);
         }
 
+        if constexpr (PIPE) {
+            if (hb + 1 < geom::EHB) hy4_prefetch_fc1_hb(mw_g, hb + 1, kg, warp, lane);
+        }
         #pragma unroll
         for (int s = 0; s < NSLICES; ++s) c_loc[s][0] = c_loc[s][1] = c_loc[s][2] = c_loc[s][3] = 0.0f;
         if (ku == 4)      hy4_pmcgx_fc1_hb_wideN<4, NSLICES, GMAX>(mw_u, hb, warp, lane, sm.x_sm, ns, c_loc);
@@ -1822,14 +1858,15 @@ __global__ void __launch_bounds__(256) k_hy4_routed_fc1_grpN(
             uint2 ov;
             *reinterpret_cast<__half2*>(&ov.x) = __floats2half2_rn(va[0], va[1]);
             *reinterpret_cast<__half2*>(&ov.y) = __floats2half2_rn(va[2], va[3]);
-            *reinterpret_cast<uint2*>(dst) = ov;
+            if constexpr (PIPE) __stcs(reinterpret_cast<uint2*>(dst), ov);
+            else *reinterpret_cast<uint2*>(dst) = ov;
         }
         __syncthreads();
     }
 }
 
 // Wave 5 Multi-hb Routed FC2 (HBP=2 halves fc1_act DRAM reads & barriers, ldmatrix.x2, bit-exact deterministic float4 store!).
-template <int NSLICES, int HBP = 2>
+template <int NSLICES, int HBP = 2, bool PIPE = false>
 __global__ void __launch_bounds__(256) k_hy4_routed_fc2_grpN(
     const __half* __restrict__ fc1_act,
     const int* __restrict__ d_n_groups,
@@ -1881,8 +1918,18 @@ __global__ void __launch_bounds__(256) k_hy4_routed_fc2_grpN(
 
     constexpr size_t BLK_PER_BIT = static_cast<size_t>(geom::EHB) * 2048;
 
+    if constexpr (PIPE) {
+        if (nb > 0) {
+            const uint8_t* mw0 = fc2 + static_cast<size_t>(tr[1]);
+            hy4_prefetch_fc2_nt(mw0, hb0 * 8 + warp, bits, lane);
+        }
+    }
     for (int b = 0; b < nb; ++b) {
         const size_t brow = static_cast<size_t>(tr[2]) + b;
+        const uint8_t* mw = fc2 + static_cast<size_t>(tr[1]) + static_cast<size_t>(b) * BLK_PER_BIT * bits;
+        if constexpr (PIPE && HBP > 1) {
+            hy4_prefetch_fc2_nt(mw, (hb0 + 1) * 8 + warp, bits, lane);
+        }
         for (int w = warp; w < pad_cnt; w += 8) {
             const uint2 xv = (w < cnt) ? *reinterpret_cast<const uint2*>(
                 fc1_act + (static_cast<size_t>(s_route[w]) * eb + b) * 128 + lane * 4)
@@ -1890,11 +1937,16 @@ __global__ void __launch_bounds__(256) k_hy4_routed_fc2_grpN(
             *reinterpret_cast<uint2*>(sm.x2[w] + lane * 4) = xv;
         }
         __syncthreads();
-        const uint8_t* mw = fc2 + static_cast<size_t>(tr[1]) + static_cast<size_t>(b) * BLK_PER_BIT * bits;
         #pragma unroll
         for (int h = 0; h < HBP; ++h) {
             const int hb = hb0 + h;
             const int n_tile = hb * 8 + warp;
+            if constexpr (PIPE) {
+                if (h == HBP - 1 && b + 1 < nb) {
+                    const uint8_t* mw_next = mw + BLK_PER_BIT * bits;
+                    hy4_prefetch_fc2_nt(mw_next, hb0 * 8 + warp, bits, lane);
+                }
+            }
             float c[NSLICES][4];
             #pragma unroll
             for (int s = 0; s < NSLICES; ++s) c[s][0] = c[s][1] = c[s][2] = c[s][3] = 0.0f;
@@ -1941,7 +1993,8 @@ __global__ void __launch_bounds__(256) k_hy4_routed_fc2_grpN(
                 const float rw = topk_w[r];
                 const float4 ov = make_float4(v[0] * sgo[0] * rw, v[1] * sgo[1] * rw,
                                               v[2] * sgo[2] * rw, v[3] * sgo[3] * rw);
-                *reinterpret_cast<float4*>(fc2_part + static_cast<size_t>(r) * geom::EH + hb * 128 + lane * 4) = ov;
+                if constexpr (PIPE) __stcs(reinterpret_cast<float4*>(fc2_part + static_cast<size_t>(r) * geom::EH + hb * 128 + lane * 4), ov);
+                else *reinterpret_cast<float4*>(fc2_part + static_cast<size_t>(r) * geom::EH + hb * 128 + lane * 4) = ov;
             }
             __syncthreads();
         }
@@ -2570,6 +2623,50 @@ __global__ void __launch_bounds__(256) k_hy4_shared_fc2_m1(
 inline void moe_forward(cublasHandle_t blas, const MoeWeights& w, MoeScratch& sc,
                         const __nv_bfloat16* x_norm, __nv_bfloat16* out_part,
                         int M, uint8_t* x8_scratch, cudaStream_t st, bool skip_add = false) {
+    static const bool use_overlap = hy4opt::get_bool("HY4_OPT_MOE_OVERLAP", true);
+    struct SharedForkCtx {
+        cudaStream_t st_sh = nullptr;
+        cudaEvent_t ev_fork = nullptr;
+        cudaEvent_t ev_join = nullptr;
+        bool ok = false;
+        SharedForkCtx() {
+            if (cudaStreamCreateWithFlags(&st_sh, cudaStreamNonBlocking) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming) == cudaSuccess) {
+                ok = true;
+            }
+        }
+    };
+    static SharedForkCtx sh_ctx;
+    const bool do_overlap = use_overlap && sh_ctx.ok && (M <= 32);
+    if (do_overlap) {
+        cudaEventRecord(sh_ctx.ev_fork, st);
+        cudaStreamWaitEvent(sh_ctx.st_sh, sh_ctx.ev_fork, 0);
+        k_hy4_prerot_x<geom::HB><<<M * geom::HB, 32, 0, sh_ctx.st_sh>>>(x_norm, w.shared.sg, sc.x_had_s, M);
+        if (M == 1) {
+            k_hy4_shared_fc1_m1<<<w.shared.eb, 256, 0, sh_ctx.st_sh>>>(
+                sc.x_had_s, w.shared.tab, w.shared.kmix, w.shared.fc1, w.shared.v1b, w.shared.v2,
+                sc.fc1_act_s, w.shared.eb);
+            k_hy4_shared_fc2_m1<<<geom::HB, 256, 0, sh_ctx.st_sh>>>(
+                sc.fc1_act_s, w.shared.tab, w.shared.fc2, w.shared.sg, w.shared.v3b, sc.shared_out, w.shared.eb);
+        } else if (M < 16) {
+            const int n_m8 = (M + 7) / 8;
+            k_hy4_shared_fc1<<<n_m8 * w.shared.eb, 256, 0, sh_ctx.st_sh>>>(
+                sc.x_had_s, w.shared.tab, w.shared.kmix, w.shared.fc1, w.shared.v1b, w.shared.v2,
+                sc.fc1_act_s, M, w.shared.eb);
+            k_hy4_shared_fc2<<<n_m8 * geom::HB, 256, 0, sh_ctx.st_sh>>>(
+                sc.fc1_act_s, w.shared.tab, w.shared.fc2, w.shared.sg, w.shared.v3b, sc.shared_out, M, w.shared.eb);
+        } else {
+            const int n_m16 = (M + 15) / 16;
+            k_hy4_shared_fc1_16<<<n_m16 * w.shared.eb, 256, 0, sh_ctx.st_sh>>>(
+                sc.x_had_s, w.shared.tab, w.shared.kmix, w.shared.fc1, w.shared.v1b, w.shared.v2,
+                sc.fc1_act_s, M, w.shared.eb);
+            k_hy4_shared_fc2_16<<<n_m16 * geom::HB, 256, 0, sh_ctx.st_sh>>>(
+                sc.fc1_act_s, w.shared.tab, w.shared.fc2, w.shared.sg, w.shared.v3b, sc.shared_out, M, w.shared.eb);
+        }
+        cudaEventRecord(sh_ctx.ev_join, sh_ctx.st_sh);
+    }
+
     // 1. Router (FP32 logits + sigmoid + bias -> top-16)
     linear_bf16_f32(blas, x_norm, w.router_w, sc.router_logits, M, geom::NEXP, geom::HID, st);
     k_hy4_router_topk16<<<M, 256, 0, st>>>(sc.router_logits, w.router_bias, sc.topk_idx, sc.topk_w, M);
@@ -2617,15 +2714,25 @@ inline void moe_forward(cublasHandle_t blas, const MoeWeights& w, MoeScratch& sc
             sc.fc1_act_r, sc.d_n_groups, sc.grp_exp, sc.grp_cnt, sc.grp_off, sc.grp_routes,
             sc.topk_w, w.routed.tab, w.routed.fc2, w.routed.sg, w.routed.v3b, sc.fc2_part_r, w.routed.eb);
     } else {
+        static const bool opt_moe_pf_pipe = hy4opt::get_bool("HY4_OPT_MOE_PF_PIPE", true);
         k_hy4_moe_build_groups_pf<64><<<1, geom::NEXP, 0, st>>>(
             sc.topk_idx, sc.d_n_groups, sc.grp_exp, sc.grp_cnt, sc.grp_off, sc.grp_routes, n_routes);
         const int grid_G = std::min(n_routes, geom::NEXP + (n_routes + 63) / 64);
-        k_hy4_routed_fc1_grpN<8><<<grid_G * w.routed.eb, 256, 0, st>>>(
-            sc.x_had_r, sc.d_n_groups, sc.grp_exp, sc.grp_cnt, sc.grp_off, sc.grp_routes,
-            w.routed.tab, w.routed.kmix, w.routed.fc1, w.routed.v1b, w.routed.v2, sc.fc1_act_r, w.routed.eb);
-        k_hy4_routed_fc2_grpN<8, 2><<<grid_G * (geom::EHB / 2), 256, 0, st>>>(
-            sc.fc1_act_r, sc.d_n_groups, sc.grp_exp, sc.grp_cnt, sc.grp_off, sc.grp_routes,
-            sc.topk_w, w.routed.tab, w.routed.fc2, w.routed.sg, w.routed.v3b, sc.fc2_part_r, w.routed.eb);
+        if (opt_moe_pf_pipe) {
+            k_hy4_routed_fc1_grpN<8, true><<<grid_G * w.routed.eb, 256, 0, st>>>(
+                sc.x_had_r, sc.d_n_groups, sc.grp_exp, sc.grp_cnt, sc.grp_off, sc.grp_routes,
+                w.routed.tab, w.routed.kmix, w.routed.fc1, w.routed.v1b, w.routed.v2, sc.fc1_act_r, w.routed.eb);
+            k_hy4_routed_fc2_grpN<8, 2, true><<<grid_G * (geom::EHB / 2), 256, 0, st>>>(
+                sc.fc1_act_r, sc.d_n_groups, sc.grp_exp, sc.grp_cnt, sc.grp_off, sc.grp_routes,
+                sc.topk_w, w.routed.tab, w.routed.fc2, w.routed.sg, w.routed.v3b, sc.fc2_part_r, w.routed.eb);
+        } else {
+            k_hy4_routed_fc1_grpN<8, false><<<grid_G * w.routed.eb, 256, 0, st>>>(
+                sc.x_had_r, sc.d_n_groups, sc.grp_exp, sc.grp_cnt, sc.grp_off, sc.grp_routes,
+                w.routed.tab, w.routed.kmix, w.routed.fc1, w.routed.v1b, w.routed.v2, sc.fc1_act_r, w.routed.eb);
+            k_hy4_routed_fc2_grpN<8, 2, false><<<grid_G * (geom::EHB / 2), 256, 0, st>>>(
+                sc.fc1_act_r, sc.d_n_groups, sc.grp_exp, sc.grp_cnt, sc.grp_off, sc.grp_routes,
+                sc.topk_w, w.routed.tab, w.routed.fc2, w.routed.sg, w.routed.v3b, sc.fc2_part_r, w.routed.eb);
+        }
     }
     {
         const size_t n4 = static_cast<size_t>(M) * (geom::EH >> 2);
@@ -2634,6 +2741,9 @@ inline void moe_forward(cublasHandle_t blas, const MoeWeights& w, MoeScratch& sc
     mx8::linear_w(blas, sc.routed_lat, w.routed_up, sc.routed_up_out, M, geom::HID, geom::EH, x8_scratch, nullptr, st);
 
     // 3. Shared PMCGX expert (H=3072, HB=24, NO swiglu clamp)
+    if (do_overlap) {
+        cudaStreamWaitEvent(st, sh_ctx.ev_join, 0);
+    } else {
     k_hy4_prerot_x<geom::HB><<<M * geom::HB, 32, 0, st>>>(x_norm, w.shared.sg, sc.x_had_s, M);
     if (M == 1) {
         k_hy4_shared_fc1_m1<<<w.shared.eb, 256, 0, st>>>(
@@ -2669,6 +2779,7 @@ inline void moe_forward(cublasHandle_t blas, const MoeWeights& w, MoeScratch& sc
             sc.fc1_act_s, M, w.shared.eb);
         k_hy4_shared_fc2_N<8, 2><<<n_m64 * (geom::HB / 2), 256, 0, st>>>(
             sc.fc1_act_s, w.shared.tab, w.shared.fc2, w.shared.sg, w.shared.v3b, sc.shared_out, M, w.shared.eb);
+    }
     }
 
     // 4. Combine routed_up_out + shared_out -> out_part [M, 3072] BF16 partial (skipped if caller fuses add+norm+inject!)
